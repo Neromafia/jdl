@@ -2284,10 +2284,20 @@ def format_ot_report(df: pd.DataFrame, period_label: str, is_single_day: bool = 
         .replace({"": "Không rõ nhóm", "nan": "Không rõ nhóm", "None": "Không rõ nhóm"})
     )
     work["exception_type"] = work["exception_type"].fillna("").astype(str).str.strip()
-    work["final_actual_hours"] = pd.to_numeric(work["final_actual_hours"], errors="coerce").fillna(0.0)
-    work["ot_hours"] = (work["final_actual_hours"] - 8.0).clip(lower=0.0)
-    work["regular_hours"] = work["final_actual_hours"].clip(lower=0.0, upper=8.0)
     work["_dt"] = pd.to_datetime(work["attendance_date"], errors="coerce")
+    is_sunday = work["_dt"].dt.dayofweek == 6
+
+    work["final_actual_hours"] = pd.to_numeric(work["final_actual_hours"], errors="coerce").fillna(0.0)
+
+    # Quy tắc OT:
+    # - Ngày thường (Thứ 2 - Thứ 7): giờ công > 8.0h là OT
+    # - Chủ nhật: tính toàn bộ giờ công là OT hết, và là OT x2 (ot_hours = final_actual_hours * 2.0)
+    work["ot_hours"] = (work["final_actual_hours"] - 8.0).clip(lower=0.0).round(2)
+    work.loc[is_sunday, "ot_hours"] = (work.loc[is_sunday, "final_actual_hours"] * 2.0).round(2)
+
+    work["regular_hours"] = work["final_actual_hours"].clip(lower=0.0, upper=8.0).round(2)
+    work.loc[is_sunday, "regular_hours"] = 0.0
+
     work["is_tl"] = work.apply(lambda r: is_team_leader(r["user_code"], r["position_name"]), axis=1)
 
     n_days = int(work["_dt"].dt.date.nunique())
@@ -2308,7 +2318,7 @@ def format_ot_report(df: pd.DataFrame, period_label: str, is_single_day: bool = 
 
     pct_tl = (tl_ot / total_ot * 100.0) if total_ot > 0 else 0.0
     pct_st = (st_ot / total_ot * 100.0) if total_ot > 0 else 0.0
-    ot_vs_regular_pct = (total_ot / total_regular * 100.0) if total_regular > 0 else 0.0
+    ot_pct = (total_ot / total_hours * 100.0) if total_hours > 0 else 0.0
 
     period_line = f"Ngày: {period_label}" if single_view else f"Ngày: {period_label} ({n_days} ngày có dữ liệu)"
     time_headers = [period_line]
@@ -2329,10 +2339,12 @@ def format_ot_report(df: pd.DataFrame, period_label: str, is_single_day: bool = 
         uniq_users = int(worked_df["user_code"].nunique())
         lines.append(f"- Lượt đi làm: {len(worked_df):,} lượt ({uniq_users:,} người) | Lượt có OT: {len(ot_df):,}")
     lines.append(f"- Tổng giờ công: {total_hours:,.2f}h")
-    lines.append(f"- Tổng giờ OT: {total_ot:,.2f}h")
+    is_all_sunday = bool(is_sunday.all()) if len(is_sunday) > 0 else False
+    ot_suffix = " (Chủ nhật tính 100% giờ công x2)" if (single_view and is_all_sunday) else ""
+    lines.append(f"- Tổng giờ OT: {total_ot:,.2f}h{ot_suffix}")
     lines.append(f"  • Tổ trưởng (TL): {tl_ot:,.2f}h ({pct_tl:.1f}% tổng OT) - {len(tl_ot_df)} người" if single_view else f"  • Tổ trưởng (TL): {tl_ot:,.2f}h ({pct_tl:.1f}% tổng OT)")
     lines.append(f"  • Nhân viên: {st_ot:,.2f}h ({pct_st:.1f}% tổng OT) - {len(st_ot_df)} người" if single_view else f"  • Nhân viên: {st_ot:,.2f}h ({pct_st:.1f}% tổng OT)")
-    lines.append(f"- Tỷ lệ OT: {ot_vs_regular_pct:.1f}%")
+    lines.append(f"- Tỷ lệ OT: {ot_pct:.1f}%")
 
     # 2. Chi tiết theo Attendance Group: tên nhóm - tổng giờ OT - SL TL (giờ OT của TL - % so với tổng OT cả kho) - SL nhân viên (giờ OT của nhân viên - % so với tổng OT cả kho)
     lines.append("")

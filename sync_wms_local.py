@@ -1142,8 +1142,14 @@ def parse_ot_work_hours_df(df_raw: pd.DataFrame) -> pd.DataFrame:
         ascending=[False, False, False],
     ).drop_duplicates(subset=["user_code", "attendance_date"], keep="first").reset_index(drop=True)
 
-    # Quy tắc OT: giờ công mặc định 8.0h -> phần dư > 8.0h là OT; <= 8.0h thì OT = 0
+    # Quy tắc OT:
+    # - Ngày thường (Thứ 2 - Thứ 7): giờ công mặc định 8.0h -> phần dư > 8.0h là OT; <= 8.0h thì OT = 0
+    # - Chủ nhật: tính toàn bộ giờ công là OT hết, và là OT x2 (ot_hours = final_actual_hours * 2.0)
+    parsed_dates = pd.to_datetime(df["attendance_date"], errors="coerce")
+    is_sunday = parsed_dates.dt.dayofweek == 6
+
     df["ot_hours"] = (df["final_actual_hours"] - 8.0).clip(lower=0.0).round(2)
+    df.loc[is_sunday, "ot_hours"] = (df.loc[is_sunday, "final_actual_hours"] * 2.0).round(2)
     df["final_actual_hours"] = df["final_actual_hours"].round(2)
 
     return df
