@@ -216,11 +216,12 @@ def format_sla_alert_message(df_urgent: pd.DataFrame, df_overdue: pd.DataFrame, 
 
 def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.datetime = None, max_hours: float = 2.5, last_update_str: str = None) -> list[str]:
     """
-    Tạo báo cáo tồn kho Backlog & SLA theo từng khách hàng (Phương án 2):
+    Tạo báo cáo tồn kho Backlog & SLA (Mẫu 2 - Đã bỏ phần an toàn, bao gồm: Quá hạn trước đó, Hôm nay, Tương lai):
     - Đầy đủ số lượng ĐƠN và số lượng PCS.
     - Không emoji.
-    - Nhóm rủi ro SLA (đã trễ hoặc sắp trễ <= max_hours) đưa lên đầu kèm mốc giờ hạn.
-    - Nhóm an toàn (> max_hours) liệt kê theo số lượng đơn giảm dần.
+    - Tồn quá hạn từ trước: gom theo khách hàng kèm hạn chót.
+    - Tồn hôm nay: chỉ hiển thị nếu có rủi ro SLA (đã trễ hoặc sắp trễ <= max_hours), không hiển thị danh sách khách an toàn.
+    - Tồn tương lai: gom gọn theo từng ngày kèm top khách hàng.
     """
     if now_vn is None:
         now_vn = datetime.datetime.now(VN_TZ).replace(tzinfo=None)
@@ -250,23 +251,41 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
 
     df['clean_owner'] = df['owner_name'].apply(clean_packing_client_name)
 
-    df_today = df[df['prod_dt'].dt.date == now_vn.date()].copy()
-    if df_today.empty:
-        date_str = now_vn.date().strftime('%d/%m/%Y')
-        return ["[BÁO CÁO TỒN KHO BACKLOG & SLA]\n" + "\n".join(time_headers) + f"\n\nKhông có đơn nào tồn đọng trong ngày hôm nay ({date_str})."]
+    now_date = now_vn.date()
+    df_past = df[df['prod_dt'].dt.date < now_date].copy()
+    df_today = df[df['prod_dt'].dt.date == now_date].copy()
+    df_future = df[df['prod_dt'].dt.date > now_date].copy()
 
-    df_today['diff_sec'] = (df_today['prod_dt'] - now_vn).dt.total_seconds()
-    df_risk = df_today[df_today['diff_sec'] <= max_hours * 3600].copy()
+    tot_bl_orders = len(df)
+    tot_bl_pcs = int(df['piece_qty'].sum())
 
-    tot_bl_orders = len(df_today)
-    tot_bl_pcs = int(df_today['piece_qty'].sum())
+    tot_past_orders = len(df_past)
+    tot_past_pcs = int(df_past['piece_qty'].sum())
 
-    tot_risk_orders = len(df_risk)
-    tot_risk_pcs = int(df_risk['piece_qty'].sum())
-    tot_overdue_orders = int((df_risk['diff_sec'] < 0).sum())
-    tot_overdue_pcs = int(df_risk[df_risk['diff_sec'] < 0]['piece_qty'].sum())
-    tot_urgent_orders = int((df_risk['diff_sec'] >= 0).sum())
-    tot_urgent_pcs = int(df_risk[df_risk['diff_sec'] >= 0]['piece_qty'].sum())
+    tot_today_orders = len(df_today)
+    tot_today_pcs = int(df_today['piece_qty'].sum())
+
+    tot_future_orders = len(df_future)
+    tot_future_pcs = int(df_future['piece_qty'].sum())
+
+    # SLA cho ngày hôm nay
+    tot_today_risk_orders = 0
+    tot_today_risk_pcs = 0
+    tot_today_overdue_orders = 0
+    tot_today_overdue_pcs = 0
+    tot_today_urgent_orders = 0
+    tot_today_urgent_pcs = 0
+    df_today_risk = pd.DataFrame()
+
+    if not df_today.empty:
+        df_today['diff_sec'] = (df_today['prod_dt'] - now_vn).dt.total_seconds()
+        df_today_risk = df_today[df_today['diff_sec'] <= max_hours * 3600].copy()
+        tot_today_risk_orders = len(df_today_risk)
+        tot_today_risk_pcs = int(df_today_risk['piece_qty'].sum())
+        tot_today_overdue_orders = int((df_today_risk['diff_sec'] < 0).sum())
+        tot_today_overdue_pcs = int(df_today_risk[df_today_risk['diff_sec'] < 0]['piece_qty'].sum())
+        tot_today_urgent_orders = int((df_today_risk['diff_sec'] >= 0).sum())
+        tot_today_urgent_pcs = int(df_today_risk[df_today_risk['diff_sec'] >= 0]['piece_qty'].sum())
 
     lines = [
         "[BÁO CÁO TỒN KHO BACKLOG & SLA]",
@@ -274,66 +293,93 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
         "",
         "1. TỔNG QUAN",
         f"- Tổng tồn chờ đóng: {tot_bl_orders:,} đơn ({tot_bl_pcs:,} pcs)",
+        f"  + Quá hạn trước đó: {tot_past_orders:,} đơn ({tot_past_pcs:,} pcs)",
     ]
 
     h_label = f"{max_hours:g} tiếng" if max_hours >= 1 else f"{int(max_hours * 60)} phút"
-    if tot_risk_orders > 0:
-        over_info = f"Đã trễ: {tot_overdue_orders:,}"
-        urg_info = f"Sắp trễ: {tot_urgent_orders:,}"
-        lines.append(f"- Đơn rủi ro SLA: {tot_risk_orders:,} đơn ({tot_risk_pcs:,} pcs) [{over_info} | {urg_info}]")
+    today_str = now_date.strftime('%d/%m')
+
+    if tot_today_risk_orders > 0:
+        lines.append(f"  + Hôm nay ({today_str}): {tot_today_orders:,} đơn ({tot_today_pcs:,} pcs) [Rủi ro SLA: {tot_today_risk_orders:,} đơn ({tot_today_risk_pcs:,} pcs)]")
     else:
-        lines.append(f"- Đơn rủi ro SLA: 0 đơn (Tất cả đơn đều an toàn > {h_label})")
+        lines.append(f"  + Hôm nay ({today_str}): {tot_today_orders:,} đơn ({tot_today_pcs:,} pcs)")
 
-    lines.extend(["", "2. TỒN KHO THEO KHÁCH HÀNG"])
+    lines.append(f"  + Tương lai: {tot_future_orders:,} đơn ({tot_future_pcs:,} pcs)")
 
-    all_summary = []
-    for owner, grp in df_today.groupby("clean_owner"):
-        grp_r = grp[grp["diff_sec"] <= max_hours * 3600]
-        n_risk_ord = len(grp_r)
-        n_risk_pcs = int(grp_r["piece_qty"].sum())
-        n_over_ord = int((grp_r["diff_sec"] < 0).sum())
-        n_over_pcs = int(grp_r[grp_r["diff_sec"] < 0]["piece_qty"].sum())
-        n_urg_ord = int((grp_r["diff_sec"] >= 0).sum())
-        n_urg_pcs = int(grp_r[grp_r["diff_sec"] >= 0]["piece_qty"].sum())
-        min_t_str = str(grp_r["production_end_time"].min())[11:16] if n_risk_ord > 0 else ""
-        all_summary.append({
-            "owner": owner,
-            "total_orders": len(grp),
-            "total_pcs": int(grp["piece_qty"].sum()),
-            "risk_orders": n_risk_ord,
-            "risk_pcs": n_risk_pcs,
-            "overdue_orders": n_over_ord,
-            "overdue_pcs": n_over_pcs,
-            "urgent_orders": n_urg_ord,
-            "urgent_pcs": n_urg_pcs,
-            "min_time": min_t_str
-        })
+    # 2. TỒN QUÁ HẠN TRƯỚC ĐÓ
+    lines.append("")
+    if df_past.empty:
+        lines.append("2. TỒN QUÁ HẠN TRƯỚC ĐÓ: Không có")
+    else:
+        lines.append("2. TỒN QUÁ HẠN TRƯỚC ĐÓ")
+        past_summary = []
+        for owner, grp in df_past.groupby("clean_owner"):
+            o_cnt = len(grp)
+            p_cnt = int(grp["piece_qty"].sum())
+            min_d_str = grp["prod_dt"].min().strftime('%d/%m')
+            past_summary.append((o_cnt, p_cnt, owner, min_d_str))
+        past_summary.sort(key=lambda x: x[0], reverse=True)
+        for o_cnt, p_cnt, owner, min_d_str in past_summary:
+            lines.append(f"- {owner}: {o_cnt:,} đơn ({p_cnt:,} pcs) - Hạn chót: {min_d_str}")
 
-    risk_clients = [x for x in all_summary if x["risk_orders"] > 0]
-    safe_clients = [x for x in all_summary if x["risk_orders"] == 0]
-
-    risk_clients.sort(key=lambda x: (x["overdue_orders"], x["risk_orders"], x["total_orders"]), reverse=True)
-    safe_clients.sort(key=lambda x: x["total_orders"], reverse=True)
-
-    if risk_clients:
-        lines.append("NHÓM CÓ RỦI RO SLA:")
-        for r in risk_clients:
-            sla_parts = []
+    # 3. TỒN HÔM NAY
+    lines.append("")
+    if df_today.empty:
+        lines.append(f"3. TỒN HÔM NAY ({today_str}): Không có đơn tồn đọng")
+    elif tot_today_risk_orders == 0:
+        lines.append(f"3. TỒN HÔM NAY ({today_str}): Không có đơn rủi ro SLA")
+    else:
+        lines.append(f"3. TỒN HÔM NAY CÓ RỦI RO SLA (<= {h_label})")
+        risk_summary = []
+        for owner, grp in df_today_risk.groupby("clean_owner"):
+            n_risk_ord = len(grp)
+            n_risk_pcs = int(grp["piece_qty"].sum())
+            n_over_ord = int((grp["diff_sec"] < 0).sum())
+            n_over_pcs = int(grp[grp["diff_sec"] < 0]["piece_qty"].sum())
+            n_urg_ord = int((grp["diff_sec"] >= 0).sum())
+            n_urg_pcs = int(grp[grp["diff_sec"] >= 0]["piece_qty"].sum())
+            min_t_str = str(grp["production_end_time"].min())[11:16]
+            risk_summary.append({
+                "owner": owner,
+                "risk_orders": n_risk_ord,
+                "risk_pcs": n_risk_pcs,
+                "overdue_orders": n_over_ord,
+                "overdue_pcs": n_over_pcs,
+                "urgent_orders": n_urg_ord,
+                "urgent_pcs": n_urg_pcs,
+                "min_time": min_t_str
+            })
+        risk_summary.sort(key=lambda x: (x["overdue_orders"], x["risk_orders"]), reverse=True)
+        for r in risk_summary:
+            parts = []
             if r["overdue_orders"] > 0:
-                sla_parts.append(f"ĐÃ TRỄ: {r['overdue_orders']:,} đơn ({r['overdue_pcs']:,} pcs)")
+                parts.append(f"ĐÃ TRỄ: {r['overdue_orders']:,} đơn ({r['overdue_pcs']:,} pcs)")
             if r["urgent_orders"] > 0:
-                sla_parts.append(f"Sắp trễ: {r['urgent_orders']:,} đơn ({r['urgent_pcs']:,} pcs) - Hạn {r['min_time']}")
-            note_str = " | ".join(sla_parts)
-            lines.append(f"- {r['owner']}: {r['total_orders']:,} đơn ({r['total_pcs']:,} pcs) [{note_str}]")
+                parts.append(f"Sắp trễ: {r['urgent_orders']:,} đơn ({r['urgent_pcs']:,} pcs) - Hạn {r['min_time']}")
+            note_str = " | ".join(parts)
+            lines.append(f"- {r['owner']}: {r['risk_orders']:,} đơn ({r['risk_pcs']:,} pcs) [{note_str}]")
 
-    if safe_clients:
-        if risk_clients:
-            lines.append("")
-            lines.append(f"NHÓM AN TOÀN (> {h_label}):")
-        else:
-            lines.append(f"TẤT CẢ KHÁCH HÀNG ĐỀU AN TOÀN (> {h_label}):")
-        for r in safe_clients:
-            lines.append(f"- {r['owner']}: {r['total_orders']:,} đơn ({r['total_pcs']:,} pcs)")
+    # 4. TỒN TƯƠNG LAI
+    lines.append("")
+    if df_future.empty:
+        lines.append("4. TỒN TƯƠNG LAI: Không có")
+    else:
+        lines.append("4. TỒN TƯƠNG LAI")
+        unique_dates = sorted(df_future["prod_dt"].dt.date.unique())
+        for d in unique_dates:
+            sub = df_future[df_future["prod_dt"].dt.date == d]
+            d_orders = len(sub)
+            d_pcs = int(sub["piece_qty"].sum())
+            d_str = d.strftime('%d/%m/%Y')
+            client_counts = sub.groupby("clean_owner").size().sort_values(ascending=False)
+            top_parts = []
+            for c_name, c_cnt in client_counts.head(4).items():
+                top_parts.append(f"{c_name}: {c_cnt:,}")
+            if len(client_counts) > 4:
+                other_cnt = client_counts.iloc[4:].sum()
+                top_parts.append(f"Khác: {other_cnt:,}")
+            top_str = ", ".join(top_parts)
+            lines.append(f"- {d_str}: {d_orders:,} đơn ({d_pcs:,} pcs) [{top_str}]")
 
     full_message = "\n".join(lines).strip()
 
@@ -1007,29 +1053,30 @@ def scan_and_alert_backlog_sla(
         else:
             return {"status": "no_prod_time", "message": "Không tìm thấy cột Production End Time."}
 
-    # Lọc đơn có hạn hôm nay
-    df_today = df[df['prod_dt'].dt.date == today_vn].copy()
-    if df_today.empty:
-        if notify_if_safe:
-            last_sync = get_last_data_update_time("BACKLOG")
-            sync_line = f"\nDữ liệu cập nhật lúc: {last_sync}" if last_sync else ""
-            msg = f"[BÁO CÁO TỒN KHO BACKLOG & SLA]\nThời gian báo cáo: {now_vn.strftime('%H:%M %d/%m/%Y')}{sync_line}\n\nKhông có đơn nào tồn đọng trong ngày hôm nay ({today_vn.strftime('%d/%m/%Y')})."
-            send_zalo_message(msg, target_chat_id=chat_id)
-        return {"status": "no_today_orders", "message": f"Không có đơn nào có hạn hôm nay ({today_vn})."}
+    # Phân tách quá hạn trước đó, hôm nay, và tương lai
+    now_date = today_vn
+    df_past = df[df['prod_dt'].dt.date < now_date].copy()
+    df_today = df[df['prod_dt'].dt.date == now_date].copy()
 
-    df_today['diff_sec'] = (df_today['prod_dt'] - now_vn).dt.total_seconds()
-    df_risk = df_today[df_today['diff_sec'] <= urgent_hours * 3600].copy()
-    total_risk = len(df_risk)
+    df_today_risk = pd.DataFrame()
+    if not df_today.empty:
+        df_today['diff_sec'] = (df_today['prod_dt'] - now_vn).dt.total_seconds()
+        df_today_risk = df_today[df_today['diff_sec'] <= urgent_hours * 3600].copy()
+
+    total_risk = len(df_past) + len(df_today_risk)
 
     if total_risk == 0 and not notify_if_safe:
         return {
             "status": "safe",
-            "message": f"Tất cả các đơn hôm nay đều an toàn (> {urgent_hours:g}h nữa mới đến hạn).",
+            "message": f"Tất cả các đơn đều an toàn (không có đơn quá hạn hay rủi ro SLA trong {urgent_hours:g}h tới).",
             "count": 0
         }
 
     # Tạo chữ ký dữ liệu để chống spam tin trùng lặp
-    all_risk_ids = sorted(df_risk['order_no'].astype(str).tolist())
+    all_risk_ids = sorted(
+        df_past['order_no'].astype(str).tolist() + 
+        (df_today_risk['order_no'].astype(str).tolist() if not df_today_risk.empty else [])
+    )
     sig_str = f"{today_vn}_{total_risk}_" + "_".join(all_risk_ids[:50])
     current_sig = hashlib.md5(sig_str.encode('utf-8')).hexdigest()
     now_ts = time.time()
@@ -1039,7 +1086,7 @@ def scan_and_alert_backlog_sla(
             if (now_ts - _LAST_ALERT_STATE["timestamp"]) < cooldown_sec:
                 return {
                     "status": "skipped_cooldown",
-                    "message": f"Danh sách đơn rủi ro ({total_risk} đơn) đã được gửi gần đây, tạm hoãn gửi lặp lại.",
+                    "message": f"Danh sách đơn rủi ro/quá hạn ({total_risk} đơn) đã được gửi gần đây, tạm hoãn gửi lặp lại.",
                     "count": total_risk
                 }
 
@@ -1068,7 +1115,7 @@ def scan_and_alert_backlog_sla(
         _LAST_ALERT_STATE["last_count"] = total_risk
         return {
             "status": "sent",
-            "message": f"Đã gửi báo cáo chi tiết Backlog ({total_risk} đơn sắp trễ) vào nhóm Zalo thành công!",
+            "message": f"Đã gửi báo cáo chi tiết Backlog ({total_risk} đơn rủi ro/quá hạn) vào nhóm Zalo thành công!",
             "count": total_risk
         }
     else:
