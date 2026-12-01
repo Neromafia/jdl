@@ -122,6 +122,18 @@ FOLDERS_CONFIG = [
             "Recommended Consumables Name":"recommended_material_name",
             "Actual Consumables Code":     "packing_material_code",
             "Actual Consumables Name":     "packing_material_name",
+            "Thời gian đóng gói":           "pack_time",
+            "Số đơn hàng":                  "order_no",
+            "Mã cửa hàng":                  "store_code",
+            "Tên chủ hàng":                 "owner_name",
+            "Mã sản phẩm":                  "sku",
+            "Tên hàng hóa":                 "product_name",
+            "Số lượng thực tế đã đóng gói": "packing_qty",
+            "Họ tên người đóng gói":        "worker_name",
+            "Mã vật tư tiêu hao đề xuất":   "recommended_material_code",
+            "Tên vật tư tiêu hao đề xuất":  "recommended_material_name",
+            "Mã số vật tư tiêu hao thực tế": "packing_material_code",
+            "Tên vật tư tiêu thụ thực tế": "packing_material_name",
         },
     },
     {
@@ -349,12 +361,19 @@ def transform_df_for_stage(df_in, stage_cfg, bq_client):
         return re.sub(r'[^a-zA-Z0-9]', '', str(s)).lower()
 
     if stage_cfg.get("column_mapping"):
-        norm_mapping = {_norm_col(k): v for k, v in stage_cfg["column_mapping"].items()}
+        exact_mapping = {str(k).strip().lower(): v for k, v in stage_cfg["column_mapping"].items()}
+        norm_mapping = {_norm_col(k): v for k, v in stage_cfg["column_mapping"].items() if _norm_col(k)}
         rename_dict = {}
+        used_targets = set()
         for col in df.columns:
-            key = _norm_col(col)
-            if key in norm_mapping:
-                rename_dict[col] = norm_mapping[key]
+            col_low = str(col).strip().lower()
+            target_col = exact_mapping.get(col_low)
+            if target_col is None:
+                key = _norm_col(col)
+                target_col = norm_mapping.get(key)
+            if target_col and target_col not in used_targets:
+                rename_dict[col] = target_col
+                used_targets.add(target_col)
         df = df.rename(columns=rename_dict)
 
     if "owner_name" in df.columns:
@@ -371,10 +390,11 @@ def transform_df_for_stage(df_in, stage_cfg, bq_client):
     if stage_cfg["folder_name"] == "BACKLOG":
         if "piece_qty" in df.columns:
             df["piece_qty"] = pd.to_numeric(df["piece_qty"], errors="coerce").fillna(0).astype(float)
-        if "received_time" not in df.columns or df["received_time"].isnull().all():
-            df["received_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        else:
-            df["received_time"] = df["received_time"].fillna(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        if "order_no" in df.columns:
+            if "received_time" not in df.columns or df["received_time"].isnull().all():
+                df["received_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                df["received_time"] = df["received_time"].fillna(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
     if stage_cfg["folder_name"] == "PICKING":
         if ("start_time" not in df.columns or df["start_time"].isnull().all()) and "end_time" in df.columns:
@@ -495,7 +515,8 @@ def sync_folder(cfg, drive_svc, bq_client, processed_map, is_full_sync, dry_run,
                     if alt_cfg["folder_name"] == cfg["folder_name"]:
                         continue
                     test_df, test_cols, test_target = transform_df_for_stage(df_raw_loaded, alt_cfg, bq_client)
-                    if test_cols and alt_cfg["time_col"] in test_cols:
+                    has_all_pks = all(pk in test_cols for pk in alt_cfg.get("primary_keys", []))
+                    if test_cols and alt_cfg["time_col"] in test_cols and has_all_pks:
                         detected_cfg = alt_cfg
                         df, cols_keep, target = test_df, test_cols, test_target
                         break

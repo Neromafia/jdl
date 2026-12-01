@@ -214,11 +214,80 @@ def format_sla_alert_message(df_urgent: pd.DataFrame, df_overdue: pd.DataFrame, 
     return "\n".join(lines)
 
 
+def compute_backlog_effective_sla(df_backlog: pd.DataFrame) -> pd.DataFrame:
+    """
+    Tính hạn SLA thực tế (`sla_dt`) cho từng đơn hàng Backlog:
+      - B2B (KKV/Jinhe, Chint, Envision): giữ nguyên `production_end_time` của WMS.
+      - B2C: áp dụng quy tắc COT theo `received_time` & chủ hàng:
+          + COT 12H: nhận < 23:29:29 ngày d (sau giờ cắt ngày d) -> hạn 12:00 ngày d+1.
+          + COT 14H: mặc định nhận <= 13:59:59 (gồm Chun, Coresnap/Camera...);
+                     Shun <= 14:29:59; Máy chạy bộ (厚载) <= 15:29:59; Topen <= 15:59:59 -> hạn 23:30 ngày d.
+          + COT 18H: 6 chủ hàng (Yaoyao, Pop Mart, Chicmax, Vention, Mira, Haday) nhận <= 17:59:59 -> hạn 23:30 ngày d.
+          + Đơn B2C nhận >= 23:29:29 ngày d -> chuyển sang 23:30 ngày d+1.
+        Lấy min(cot_dt, prod_dt) để không bỏ sót nếu WMS đặt hạn sớm hơn (vd 16:00).
+    """
+    df = df_backlog.copy()
+    if 'prod_dt' not in df.columns:
+        df['prod_dt'] = pd.to_datetime(df['production_end_time'], errors='coerce') if 'production_end_time' in df.columns else pd.NaT
+
+    if 'rec_dt' not in df.columns:
+        df['rec_dt'] = pd.to_datetime(df['received_time'], errors='coerce') if 'received_time' in df.columns else pd.NaT
+
+    if 'owner_name' not in df.columns:
+        df['owner_name'] = ""
+
+    def _calc_row(row):
+        owner_raw = str(row.get('owner_name', '') or '')
+        p_dt = row.get('prod_dt')
+        r_dt = row.get('rec_dt')
+
+        if classify_packing_client(owner_raw) == 'B2B' or pd.isna(r_dt):
+            return p_dt, "B2B"
+
+        u = owner_raw.upper()
+        if any(k in u for k in ['YAOYAO', 'POP MART', 'CHICMAX', 'VENTION', 'MIRA', 'HADAY']):
+            cutoff_t = datetime.time(17, 59, 59)
+            base_cot = "COT 18H"
+        elif 'TOP ENTERPRISE' in u or 'TOPEN' in u:
+            cutoff_t = datetime.time(15, 59, 59)
+            base_cot = "COT 14H"
+        elif '厚载' in u or 'MAY CHAY BO' in u or 'MÁY CHẠY BỘ' in u:
+            cutoff_t = datetime.time(15, 29, 59)
+            base_cot = "COT 14H"
+        elif 'SHUNCAI' in u:
+            cutoff_t = datetime.time(14, 29, 59)
+            base_cot = "COT 14H"
+        else:
+            cutoff_t = datetime.time(13, 59, 59)
+            base_cot = "COT 14H"
+
+        d = r_dt.date()
+        t = r_dt.time()
+        if t <= cutoff_t:
+            cot_dt = datetime.datetime.combine(d, datetime.time(23, 30, 0))
+            cot_label = base_cot
+        elif t < datetime.time(23, 29, 29):
+            cot_dt = datetime.datetime.combine(d + datetime.timedelta(days=1), datetime.time(12, 0, 0))
+            cot_label = "COT 12H"
+        else:
+            cot_dt = datetime.datetime.combine(d + datetime.timedelta(days=1), datetime.time(23, 30, 0))
+            cot_label = base_cot
+
+        eff_dt = min(cot_dt, p_dt) if pd.notna(p_dt) else cot_dt
+        return eff_dt, cot_label
+
+    calc_res = df.apply(_calc_row, axis=1)
+    df['sla_dt'] = [r[0] for r in calc_res]
+    df['cot_label'] = [r[1] for r in calc_res]
+    return df
+
+
 def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.datetime = None, max_hours: float = 2.5, last_update_str: str = None) -> list[str]:
     """
     Tạo báo cáo tồn kho Backlog & SLA (Mẫu 2 - Đã bỏ phần an toàn, bao gồm: Quá hạn trước đó, Hôm nay, Tương lai):
     - Đầy đủ số lượng ĐƠN và số lượng PCS.
     - Không emoji.
+    - Áp dụng rule COT 12H / 14H / 18H cho B2C và Production End Time cho B2B.
     - Tồn quá hạn từ trước: gom theo khách hàng kèm hạn chót.
     - Tồn hôm nay: chỉ hiển thị nếu có rủi ro SLA (đã trễ hoặc sắp trễ <= max_hours), không hiển thị danh sách khách an toàn.
     - Tồn tương lai: gom gọn theo từng ngày kèm top khách hàng.
@@ -237,12 +306,10 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
     if df_backlog is None or df_backlog.empty:
         return ["[BÁO CÁO TỒN KHO BACKLOG & SLA]\n" + "\n".join(time_headers) + "\n\nKhông có dữ liệu đơn Backlog tồn đọng."]
 
-    df = df_backlog.copy()
-    if 'prod_dt' not in df.columns:
-        if 'production_end_time' in df.columns:
-            df['prod_dt'] = pd.to_datetime(df['production_end_time'], errors='coerce')
-        else:
-            return ["[BÁO CÁO TỒN KHO BACKLOG & SLA]\n" + "\n".join(time_headers) + "\n\nKhông tìm thấy thông tin hạn sản xuất (Production End Time)."]
+    if 'production_end_time' not in df_backlog.columns and 'prod_dt' not in df_backlog.columns and 'received_time' not in df_backlog.columns:
+        return ["[BÁO CÁO TỒN KHO BACKLOG & SLA]\n" + "\n".join(time_headers) + "\n\nKhông tìm thấy thông tin hạn sản xuất (Production End Time)."]
+
+    df = compute_backlog_effective_sla(df_backlog)
 
     if 'piece_qty' in df.columns:
         df['piece_qty'] = pd.to_numeric(df['piece_qty'], errors='coerce').fillna(0).astype(int)
@@ -252,9 +319,9 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
     df['clean_owner'] = df['owner_name'].apply(clean_packing_client_name)
 
     now_date = now_vn.date()
-    df_past = df[df['prod_dt'].dt.date < now_date].copy()
-    df_today = df[df['prod_dt'].dt.date == now_date].copy()
-    df_future = df[df['prod_dt'].dt.date > now_date].copy()
+    df_past = df[df['sla_dt'].dt.date < now_date].copy()
+    df_today = df[df['sla_dt'].dt.date == now_date].copy()
+    df_future = df[df['sla_dt'].dt.date > now_date].copy()
 
     tot_bl_orders = len(df)
     tot_bl_pcs = int(df['piece_qty'].sum())
@@ -271,21 +338,13 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
     # SLA cho ngày hôm nay
     tot_today_risk_orders = 0
     tot_today_risk_pcs = 0
-    tot_today_overdue_orders = 0
-    tot_today_overdue_pcs = 0
-    tot_today_urgent_orders = 0
-    tot_today_urgent_pcs = 0
     df_today_risk = pd.DataFrame()
 
     if not df_today.empty:
-        df_today['diff_sec'] = (df_today['prod_dt'] - now_vn).dt.total_seconds()
+        df_today['diff_sec'] = (df_today['sla_dt'] - now_vn).dt.total_seconds()
         df_today_risk = df_today[df_today['diff_sec'] <= max_hours * 3600].copy()
         tot_today_risk_orders = len(df_today_risk)
         tot_today_risk_pcs = int(df_today_risk['piece_qty'].sum())
-        tot_today_overdue_orders = int((df_today_risk['diff_sec'] < 0).sum())
-        tot_today_overdue_pcs = int(df_today_risk[df_today_risk['diff_sec'] < 0]['piece_qty'].sum())
-        tot_today_urgent_orders = int((df_today_risk['diff_sec'] >= 0).sum())
-        tot_today_urgent_pcs = int(df_today_risk[df_today_risk['diff_sec'] >= 0]['piece_qty'].sum())
 
     lines = [
         "[BÁO CÁO TỒN KHO BACKLOG & SLA]",
@@ -316,7 +375,7 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
         for owner, grp in df_past.groupby("clean_owner"):
             o_cnt = len(grp)
             p_cnt = int(grp["piece_qty"].sum())
-            min_d_str = grp["prod_dt"].min().strftime('%d/%m')
+            min_d_str = grp["sla_dt"].min().strftime('%d/%m')
             past_summary.append((o_cnt, p_cnt, owner, min_d_str))
         past_summary.sort(key=lambda x: x[0], reverse=True)
         for o_cnt, p_cnt, owner, min_d_str in past_summary:
@@ -338,7 +397,9 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
             n_over_pcs = int(grp[grp["diff_sec"] < 0]["piece_qty"].sum())
             n_urg_ord = int((grp["diff_sec"] >= 0).sum())
             n_urg_pcs = int(grp[grp["diff_sec"] >= 0]["piece_qty"].sum())
-            min_t_str = str(grp["production_end_time"].min())[11:16]
+            min_sla = grp["sla_dt"].min()
+            min_t_str = min_sla.strftime('%H:%M') if pd.notna(min_sla) else ""
+            has_cot12 = bool((grp["cot_label"] == "COT 12H").any())
             risk_summary.append({
                 "owner": owner,
                 "risk_orders": n_risk_ord,
@@ -347,15 +408,17 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
                 "overdue_pcs": n_over_pcs,
                 "urgent_orders": n_urg_ord,
                 "urgent_pcs": n_urg_pcs,
-                "min_time": min_t_str
+                "min_time": min_t_str,
+                "has_cot12": has_cot12
             })
         risk_summary.sort(key=lambda x: (x["overdue_orders"], x["risk_orders"]), reverse=True)
         for r in risk_summary:
             parts = []
+            cot_note = " (COT 12H)" if r["has_cot12"] else ""
             if r["overdue_orders"] > 0:
-                parts.append(f"ĐÃ TRỄ: {r['overdue_orders']:,} đơn ({r['overdue_pcs']:,} pcs)")
+                parts.append(f"ĐÃ TRỄ: {r['overdue_orders']:,} đơn ({r['overdue_pcs']:,} pcs){cot_note if r['urgent_orders'] == 0 else ''}")
             if r["urgent_orders"] > 0:
-                parts.append(f"Sắp trễ: {r['urgent_orders']:,} đơn ({r['urgent_pcs']:,} pcs) - Hạn {r['min_time']}")
+                parts.append(f"Sắp trễ: {r['urgent_orders']:,} đơn ({r['urgent_pcs']:,} pcs) - Hạn {r['min_time']}{cot_note}")
             note_str = " | ".join(parts)
             lines.append(f"- {r['owner']}: {r['risk_orders']:,} đơn ({r['risk_pcs']:,} pcs) [{note_str}]")
 
@@ -365,9 +428,9 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
         lines.append("4. TỒN TƯƠNG LAI: Không có")
     else:
         lines.append("4. TỒN TƯƠNG LAI")
-        unique_dates = sorted(df_future["prod_dt"].dt.date.unique())
+        unique_dates = sorted(df_future["sla_dt"].dt.date.unique())
         for d in unique_dates:
-            sub = df_future[df_future["prod_dt"].dt.date == d]
+            sub = df_future[df_future["sla_dt"].dt.date == d]
             d_orders = len(sub)
             d_pcs = int(sub["piece_qty"].sum())
             d_str = d.strftime('%d/%m/%Y')
@@ -1045,22 +1108,20 @@ def scan_and_alert_backlog_sla(
     now_vn = datetime.datetime.now(VN_TZ).replace(tzinfo=None)
     today_vn = now_vn.date()
 
-    # Chuẩn hóa cột prod_dt
-    df = df_backlog.copy()
-    if 'prod_dt' not in df.columns:
-        if 'production_end_time' in df.columns:
-            df['prod_dt'] = pd.to_datetime(df['production_end_time'], errors='coerce')
-        else:
-            return {"status": "no_prod_time", "message": "Không tìm thấy cột Production End Time."}
+    # Chuẩn hóa hạn SLA thực tế (B2C theo COT 12H/14H/18H, B2B giữ Production End Time)
+    if 'production_end_time' not in df_backlog.columns and 'prod_dt' not in df_backlog.columns and 'received_time' not in df_backlog.columns:
+        return {"status": "no_prod_time", "message": "Không tìm thấy cột Production End Time."}
+
+    df = compute_backlog_effective_sla(df_backlog)
 
     # Phân tách quá hạn trước đó, hôm nay, và tương lai
     now_date = today_vn
-    df_past = df[df['prod_dt'].dt.date < now_date].copy()
-    df_today = df[df['prod_dt'].dt.date == now_date].copy()
+    df_past = df[df['sla_dt'].dt.date < now_date].copy()
+    df_today = df[df['sla_dt'].dt.date == now_date].copy()
 
     df_today_risk = pd.DataFrame()
     if not df_today.empty:
-        df_today['diff_sec'] = (df_today['prod_dt'] - now_vn).dt.total_seconds()
+        df_today['diff_sec'] = (df_today['sla_dt'] - now_vn).dt.total_seconds()
         df_today_risk = df_today[df_today['diff_sec'] <= urgent_hours * 3600].copy()
 
     total_risk = len(df_past) + len(df_today_risk)
