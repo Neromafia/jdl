@@ -681,12 +681,11 @@ def format_etc_report(
     now_vn: datetime.datetime = None,
     last_update_str: str = None,
     df_ord_all: pd.DataFrame = None,
-    df_pick_stats: pd.DataFrame = None,
 ) -> str:
     """
-    Tạo báo cáo /clear kết hợp 3 nguồn ORDER - PACKING - BACKLOG (+ PICKING):
+    Tạo báo cáo /clear kết hợp 3 nguồn ORDER - PACKING - BACKLOG:
       1. Tổng quan toàn kho + Dự báo tồn tới mốc 18:00 & giờ đóng xong riêng cho B2C (đơn/h) và B2B (PCS/h).
-      2. Đề xuất nhân sự OT (cả Pick + Pack) theo UPH thực tế để clear hết tồn B2C theo các mốc giờ về (21:00 / 22:00 / 23:00).
+      2. Đề xuất nhân sự OT (Pack B2C) theo UPH thực tế để clear hết tồn B2C theo các mốc giờ về (21:00 / 22:00 / 23:00).
     """
     if now_vn is None:
         now_vn = datetime.datetime.now(VN_TZ).replace(tzinfo=None)
@@ -735,7 +734,6 @@ def format_etc_report(
     h_cols = [f"h{h:02d}" for h in range(0, 24)]
     df_ord_today = pd.DataFrame()
     df_ord_hist = pd.DataFrame()
-    wip_picked_b2c = 0
     if df_ord_all is not None and not df_ord_all.empty and "order_date" in df_ord_all.columns:
         ord_tmp = df_ord_all.copy()
         for hc in h_cols:
@@ -749,16 +747,6 @@ def format_etc_report(
 
         if "order_status" in ord_tmp.columns:
             st_low = ord_tmp["order_status"].fillna("").astype(str).str.strip().str.lower()
-            # Tính lượng hàng B2C đã Pick xong nhưng chưa Pack từ fact_order hôm nay (nếu có cả 2 status)
-            today_b2c_mask = (ord_tmp["_ord_date"] == today) & (ord_tmp["ctype"] == "B2C")
-            ord_today_b2c = ord_tmp[today_b2c_mask]
-            if not ord_today_b2c.empty:
-                st_b2c = st_low.loc[ord_today_b2c.index]
-                if (st_b2c == "picking completed").any() and (st_b2c == "packing completed").any():
-                    pk_done = int(ord_today_b2c[st_b2c == "picking completed"]["total_orders"].sum())
-                    pa_done = int(ord_today_b2c[st_b2c == "packing completed"]["total_orders"].sum())
-                    wip_picked_b2c = max(pk_done - pa_done, 0)
-
             has_rec = ord_tmp.assign(_sl=st_low).groupby("_ord_date")["_sl"].transform(lambda s: (s == "order received").any())
             ord_tmp = ord_tmp[~has_rec | (st_low == "order received")].copy()
 
@@ -978,7 +966,7 @@ def format_etc_report(
         else:
             lines.append("- Chưa có đủ dữ liệu lịch sử khung giờ chiều (< 18h00) trong bảng ORDER.")
 
-    # --- 6. ĐỀ XUẤT NHÂN SỰ OT (PICK + PACK) DỰA TRÊN UPH THỰC TẾ ---
+    # --- 6. ĐỀ XUẤT NHÂN SỰ OT (PACK B2C) DỰA TRÊN UPH THỰC TẾ ---
     if target_bl_b2c > 0:
         import math
         # Tính Pack UPH thực tế hôm nay (loại giờ trưa 12h, giờ đầu/cuối thiếu phút)
@@ -1009,44 +997,14 @@ def format_etc_report(
                 if not full_pk.empty and full_pk["packers"].sum() > 0:
                     pack_uph = float(full_pk["orders"].sum() / full_pk["packers"].sum())
 
-        # Tính Pick UPH thực tế (ưu tiên hôm nay, fallback lịch sử fact_picking)
-        pick_uph = 50.0
-        pick_uph_src = "định mức"
-        if df_pick_stats is not None and not df_pick_stats.empty:
-            ps = df_pick_stats.copy()
-            ps["pick_date"] = pd.to_datetime(ps["pick_date"], errors="coerce").dt.date
-            ps["pick_hr"] = pd.to_numeric(ps["pick_hr"], errors="coerce").fillna(-1).astype(int)
-            ps["orders"] = pd.to_numeric(ps["orders"], errors="coerce").fillna(0)
-            ps["pickers"] = pd.to_numeric(ps["pickers"], errors="coerce").fillna(0)
-            ps_today = ps[(ps["pick_date"] == today) & (ps["pick_hr"] != 12) & (ps["orders"] >= 50) & (ps["pickers"] > 0)]
-            if not ps_today.empty:
-                pick_uph = float(ps_today["orders"].sum() / ps_today["pickers"].sum())
-                pick_uph_src = "hôm nay"
-            else:
-                ps_hist = ps[(ps["pick_date"] < today) & (ps["pick_hr"] != 12) & (ps["orders"] >= 50) & (ps["pickers"] > 0)].copy()
-                if not ps_hist.empty:
-                    ps_hist["_uph"] = ps_hist["orders"] / ps_hist["pickers"]
-                    ps_hist = ps_hist[ps_hist["_uph"] <= 120]
-                    if not ps_hist.empty:
-                        recent_dates = sorted(ps_hist["pick_date"].unique(), reverse=True)[:5]
-                        ps_recent = ps_hist[ps_hist["pick_date"].isin(recent_dates)]
-                        if not ps_recent.empty and ps_recent["pickers"].sum() > 0:
-                            pick_uph = float(ps_recent["orders"].sum() / ps_recent["pickers"].sum())
-                            pick_uph_src = "TB Picking"
-
-        pick_need_orders = max(target_bl_b2c - wip_picked_b2c, 0)
         pack_mh = target_bl_b2c / pack_uph
-        pick_mh = (pick_need_orders / pick_uph) if pick_need_orders > 0 else 0.0
 
         sec_idx = "3" if now_vn < cutoff_18 else "2"
         lines.append("")
-        lines.append(f"{sec_idx}. ĐỀ XUẤT NHÂN SỰ OT (PICK + PACK B2C)")
-        pkr_note = f" | hiện có {active_packers} Pack" if active_packers > 0 else ""
-        lines.append(f"- UPH thực tế: Pick {pick_uph:.1f}/h ({pick_uph_src}) | Pack {pack_uph:.1f}/h{pkr_note}")
-        if wip_picked_b2c > 0:
-            lines.append(f"- Tải OT {ot_base_lbl}: Đóng {target_bl_b2c:,} đơn | Nhặt thêm {pick_need_orders:,} đơn (đã nhặt sẵn {wip_picked_b2c:,})")
-        else:
-            lines.append(f"- Tải OT {ot_base_lbl}: ~{target_bl_b2c:,} đơn (Pick ~{pick_mh:.1f}h công | Pack ~{pack_mh:.1f}h công)")
+        lines.append(f"{sec_idx}. ĐỀ XUẤT NHÂN SỰ OT (PACK B2C)")
+        pkr_note = f" | hiện có {active_packers} người" if active_packers > 0 else ""
+        lines.append(f"- UPH Pack thực tế: {pack_uph:.1f}/h{pkr_note}")
+        lines.append(f"- Tải OT {ot_base_lbl}: ~{target_bl_b2c:,} đơn (~{pack_mh:.1f}h công)")
 
         target_ends = []
         for h_end in (21, 22, 23):
@@ -1057,12 +1015,10 @@ def format_etc_report(
             target_ends = [((ot_base_dt + datetime.timedelta(hours=h_d)).strftime("%H:%M"), float(h_d)) for h_d in (2, 3)]
 
         for lbl_end, dur_h in target_ends:
-            n_pick = math.ceil(pick_mh / dur_h) if pick_mh > 0 else 0
             n_pack = math.ceil(pack_mh / dur_h)
-            tot_hc = n_pick + n_pack
             dur_txt = f"{dur_h:g}h" if dur_h >= 1 else f"{int(dur_h*60)}p"
             ot_word = f"OT {dur_txt}" if ot_base_dt >= cutoff_18 else f"còn {dur_txt}"
-            lines.append(f"  + Xong {lbl_end} ({ot_word}): {n_pick} Pick + {n_pack} Pack = {tot_hc} người")
+            lines.append(f"  + Xong {lbl_end} ({ot_word}): {n_pack} người")
 
     return "\n".join(lines).strip()
 
@@ -1125,29 +1081,13 @@ def handle_etc_command(target_chat_id: str = None, dry_run: bool = False) -> tup
         """
         df_ord_all = client.query(sql_ord).to_dataframe()
 
-        sql_pick_stats = f"""
-        SELECT
-            DATE(COALESCE(end_time, start_time)) as pick_date,
-            EXTRACT(HOUR FROM COALESCE(end_time, start_time)) as pick_hr,
-            COUNT(DISTINCT order_no) as orders,
-            COUNT(DISTINCT NULLIF(TRIM(COALESCE(NULLIF(TRIM(worker_id), ''), worker_name)), '')) as pickers
-        FROM `jingdong-505914.wms_data.fact_picking`
-        WHERE DATE(COALESCE(end_time, start_time)) >= DATE_SUB('{today}', INTERVAL 21 DAY)
-          AND (UPPER(COALESCE(owner_name, '')) NOT LIKE '%KKV%'
-               AND UPPER(COALESCE(owner_name, '')) NOT LIKE '%JINHE%'
-               AND UPPER(COALESCE(owner_name, '')) NOT LIKE '%CHINT%'
-               AND UPPER(COALESCE(owner_name, '')) NOT LIKE '%ENVISION%')
-        GROUP BY pick_date, pick_hr
-        """
-        df_pick_stats = client.query(sql_pick_stats).to_dataframe()
-
     except Exception as e:
         err_msg = f"[LỖI] Không thể đọc dữ liệu để dự báo ETC: {e}"
         if not dry_run:
             send_zalo_message(err_msg)
         return False, err_msg
 
-    report_text = format_etc_report(df_pack, df_bl, now_vn, df_ord_all=df_ord_all, df_pick_stats=df_pick_stats)
+    report_text = format_etc_report(df_pack, df_bl, now_vn, df_ord_all=df_ord_all)
 
     if dry_run:
         return True, report_text
