@@ -837,12 +837,6 @@ def format_etc_report(
                 est_hour_tot += est_ct
             est_incoming_before_18 += est_hour_tot
 
-    # --- 5. Map theo 2 loại khách hàng B2C & B2B ---
-    ord_ct = df_ord_today.groupby("ctype")["total_orders"].sum().to_dict() if not df_ord_today.empty else {}
-    pack_ct = pack_tmp.groupby("ctype")["order_no"].nunique().to_dict() if not pack_tmp.empty else {}
-    bl_today_ct = bl_today_df.groupby("ctype")["order_no"].nunique().to_dict() if not bl_today_df.empty else {}
-    bl_all_ct = bl_all_df.groupby("ctype")["order_no"].nunique().to_dict() if not bl_all_df.empty else {}
-
     lines = [
         "[DỰ BÁO CLEAR BACKLOG - KHO JDL]",
     ] + time_headers + [
@@ -892,33 +886,6 @@ def format_etc_report(
                 lines.append(f"- Tổng tải dự kiến tới 18h00: ~{tot_workload_to_18:,} đơn (chưa có tốc độ đóng gói)")
         else:
             lines.append("- Chưa có đủ dữ liệu lịch sử khung giờ chiều (< 18h00) trong bảng ORDER.")
-
-    # Chi tiết tách B2C - B2B
-    lines.append("")
-    lines.append("3. CHI TIẾT CLEAR THEO NHÓM KHÁCH (B2C - B2B)" if now_vn < cutoff_18 else "2. CHI TIẾT CLEAR THEO NHÓM KHÁCH (B2C - B2B)")
-
-    for ct, label in [("B2C", "KHÁCH B2C"), ("B2B", "KHÁCH B2B")]:
-        o = int(ord_ct.get(ct, 0))
-        p = int(pack_ct.get(ct, 0))
-        bt = int(bl_today_ct.get(ct, 0))
-        spd_ct = (p / elapsed_hr) if total_packed > 0 else 0.0
-
-        spd_txt = f" ({int(round(spd_ct)):,}/h)" if spd_ct >= 1 else ""
-
-        if bt == 0:
-            clr_txt = "Đã clear hết"
-        elif spd_ct >= 1.0:
-            hrs_ct = bt / spd_ct
-            etc_ct = (now_vn + datetime.timedelta(hours=hrs_ct)).strftime("%H:%M")
-            clr_txt = f"~{_fmt_dur(hrs_ct)} (xong ~{etc_ct})"
-        elif avg_speed > 0:
-            hrs_ct = bt / avg_speed
-            etc_ct = (now_vn + datetime.timedelta(hours=hrs_ct)).strftime("%H:%M")
-            clr_txt = f"Chưa đóng hôm nay (theo tốc độ chung ~{_fmt_dur(hrs_ct)} -> ~{etc_ct})"
-        else:
-            clr_txt = "Chưa có sản lượng"
-
-        lines.append(f"- {label}: Nhận {o:,} | Đóng {p:,}{spd_txt} | Tồn {bt:,} -> {clr_txt}")
 
     return "\n".join(lines).strip()
 
