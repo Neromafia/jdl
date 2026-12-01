@@ -683,11 +683,10 @@ def format_etc_report(
     df_ord_all: pd.DataFrame = None,
 ) -> str:
     """
-    Tạo báo cáo /clear kết hợp 3 nguồn ORDER - PACKING - BACKLOG:
-      1. Tổng quan toàn kho (Số đơn nhận từ ORDER, sản lượng & tốc độ PACKING, tồn BACKLOG hôm nay/tương lai, giờ dự kiến clear).
-      2. Chi tiết clear theo từng chủ hàng (Order | Pack + tốc độ | Backlog hôm nay -> thời gian dự kiến clear).
-      3. Dự kiến số lượng đơn có thể nhận trong các khung giờ tương lai dựa trên dữ liệu lịch sử & xu hướng ORDER.
-    Tự động tối ưu độ dài để gói gọn trong 1 tin nhắn Zalo (<= 1,800 ký tự).
+    Tạo báo cáo /clear kết hợp 3 nguồn ORDER - PACKING - BACKLOG (tách B2C & B2B):
+      1. Tổng quan toàn kho + Dự báo tồn tới mốc 18:00 & giờ đóng xong toàn bộ đơn nhận trước 18:00
+         (đơn nhận từ 18:00 trở đi chuyển sang ngày hôm sau).
+      2. Chi tiết clear theo 2 nhóm B2C & B2B (Nhận | Đóng + tốc độ | Tồn -> Thời gian & giờ xong).
     """
     if now_vn is None:
         now_vn = datetime.datetime.now(VN_TZ).replace(tzinfo=None)
@@ -703,7 +702,7 @@ def format_etc_report(
         same_date = None
         dates_seen = set()
         raw_items = [("Order", ord_up), ("Pack", pack_up), ("Backlog", bl_up)]
-        for lbl, val in raw_items:
+        for _, val in raw_items:
             if val and " " in val:
                 _, d_part = val.split(" ", 1)
                 dates_seen.add(d_part)
@@ -745,7 +744,6 @@ def format_etc_report(
                 ord_tmp[hc] = 0
         ord_tmp["total_orders"] = pd.to_numeric(ord_tmp.get("total_orders", 0), errors="coerce").fillna(0).astype(int)
         ord_tmp["_ord_date"] = pd.to_datetime(ord_tmp["order_date"], errors="coerce").dt.date
-        ord_tmp["clean_owner"] = ord_tmp.get("owner_name", "").apply(clean_packing_client_name)
         ord_tmp["ctype"] = ord_tmp.get("owner_name", "").apply(classify_packing_client)
         df_ord_today = ord_tmp[ord_tmp["_ord_date"] == today].copy()
         df_ord_hist = ord_tmp[ord_tmp["_ord_date"] < today].copy()
@@ -758,7 +756,6 @@ def format_etc_report(
     recent_speed = 0
     s_min = ""
     s_max = ""
-    df_pack_1h = pd.DataFrame()
     if df_pack is not None and not df_pack.empty and "order_no" in df_pack.columns:
         pack_tmp = df_pack.copy()
         if "pack_time" in pack_tmp.columns:
@@ -766,7 +763,6 @@ def format_etc_report(
             pack_tmp = pack_tmp[pack_tmp["pack_time"].notna()]
         if "owner_name" not in pack_tmp.columns:
             pack_tmp["owner_name"] = ""
-        pack_tmp["clean_owner"] = pack_tmp["owner_name"].apply(clean_packing_client_name)
         pack_tmp["ctype"] = pack_tmp["owner_name"].apply(classify_packing_client)
         total_packed = int(pack_tmp["order_no"].nunique())
         if not pack_tmp.empty and "pack_time" in pack_tmp.columns:
@@ -775,8 +771,7 @@ def format_etc_report(
             elapsed_hr = max((max_t - min_t).total_seconds() / 3600.0, 0.5)
             avg_speed = max(total_packed / elapsed_hr, 1.0)
             t_60m_ago = max_t - datetime.timedelta(minutes=60)
-            df_pack_1h = pack_tmp[pack_tmp["pack_time"] >= t_60m_ago]
-            recent_speed = max(int(df_pack_1h["order_no"].nunique()), 1)
+            recent_speed = max(int(pack_tmp[pack_tmp["pack_time"] >= t_60m_ago]["order_no"].nunique()), 1)
             s_min = min_t.strftime("%H:%M")
             s_max = max_t.strftime("%H:%M")
 
@@ -792,7 +787,6 @@ def format_etc_report(
             tot_bl_all = tot_bl_today
         elif "owner_name" in df_bl.columns and ("received_time" in df_bl.columns or "production_end_time" in df_bl.columns):
             bl_all_df = compute_backlog_effective_sla(df_bl)
-            bl_all_df["clean_owner"] = bl_all_df["owner_name"].apply(clean_packing_client_name)
             bl_all_df["ctype"] = bl_all_df["owner_name"].apply(classify_packing_client)
             bl_today_df = bl_all_df[bl_all_df["sla_dt"].dt.date <= today].copy()
             tot_bl_today = int(bl_today_df["order_no"].nunique())
@@ -804,175 +798,133 @@ def format_etc_report(
 
     tot_ord_today = int(df_ord_today["total_orders"].sum()) if not df_ord_today.empty else 0
 
-    # --- 4. Dự kiến đơn hàng các khung giờ tương lai từ ORDER ---
+    # --- 4. Dự kiến đơn hàng nhận thêm đến trước 18:00 (chỉ tính giờ < 18h) ---
+    cutoff_18 = datetime.datetime.combine(today, datetime.time(18, 0, 0))
     curr_h = now_vn.hour
-    past_h_cols = [f"h{h:02d}" for h in range(0, curr_h)]
-    future_hours = list(range(curr_h + 1, 24))
-    forecast_details = []  # [(fh, tot_fh, cli_ests_dict)]
-    missing_evening = False
+    est_incoming_before_18 = 0
+    has_forecast_to_18 = False
 
-    if not df_ord_hist.empty and future_hours:
+    if now_vn < cutoff_18 and not df_ord_hist.empty:
+        past_h_cols = [f"h{h:02d}" for h in range(0, curr_h)]
+        target_hours = list(range(curr_h, 18))
         hist_day_tot = df_ord_hist.groupby("_ord_date")[h_cols].sum()
-        for fh in future_hours:
+
+        for fh in target_hours:
             col = f"h{fh:02d}"
             valid_dates = hist_day_tot[hist_day_tot[col] > 0].index.tolist()
             if not valid_dates:
-                if fh >= 18:
-                    missing_evening = True
                 continue
+            has_forecast_to_18 = True
             sub_hist = df_ord_hist[df_ord_hist["_ord_date"].isin(valid_dates)]
-            hist_cli_day = sub_hist.groupby(["_ord_date", "clean_owner"])[h_cols].sum().reset_index()
-            cli_ests = {}
-            for cli, grp_c in hist_cli_day.groupby("clean_owner"):
-                today_c_morn = int(df_ord_today[df_ord_today["clean_owner"] == cli][past_h_cols].sum().sum()) if (not df_ord_today.empty and past_h_cols) else 0
+            hist_ctype_day = sub_hist.groupby(["_ord_date", "ctype"])[h_cols].sum().reset_index()
+
+            est_hour_tot = 0
+            for ct, grp_ct in hist_ctype_day.groupby("ctype"):
+                today_ct_morn = int(df_ord_today[df_ord_today["ctype"] == ct][past_h_cols].sum().sum()) if (not df_ord_today.empty and past_h_cols) else 0
                 day_preds = []
-                for _, hr in grp_c.iterrows():
+                for _, hr in grp_ct.iterrows():
                     val_fh = int(hr[col])
-                    hist_c_morn = int(hr[past_h_cols].sum()) if past_h_cols else 0
-                    if hist_c_morn > 0 and today_c_morn > 0:
-                        ratio = max(0.6, min(1.8, (today_c_morn / hist_c_morn) ** 0.5))
+                    hist_ct_morn = int(hr[past_h_cols].sum()) if past_h_cols else 0
+                    if hist_ct_morn > 0 and today_ct_morn > 0:
+                        ratio = max(0.6, min(1.8, (today_ct_morn / hist_ct_morn) ** 0.5))
                     else:
                         ratio = 1.0
                     day_preds.append(val_fh * ratio)
-                est_c = int(round(sum(day_preds) / len(day_preds)))
-                if est_c > 0:
-                    cli_ests[cli] = est_c
-            tot_fh = sum(cli_ests.values())
-            if tot_fh > 0:
-                forecast_details.append((fh, tot_fh, cli_ests))
+                est_ct = int(round(sum(day_preds) / len(day_preds)))
+                if fh == curr_h and not df_ord_today.empty:
+                    actual_curr_h = int(df_ord_today[df_ord_today["ctype"] == ct][col].sum())
+                    est_ct = max(est_ct - actual_curr_h, 0)
+                est_hour_tot += est_ct
+            est_incoming_before_18 += est_hour_tot
 
-    # --- 5. Chuẩn bị map từng chủ hàng ---
-    ord_map = df_ord_today.groupby("clean_owner")["total_orders"].sum().to_dict() if not df_ord_today.empty else {}
-    pack_map = pack_tmp.groupby("clean_owner")["order_no"].nunique().to_dict() if not pack_tmp.empty else {}
-    bl_today_map = bl_today_df.groupby("clean_owner")["order_no"].nunique().to_dict() if not bl_today_df.empty else {}
-    bl_all_map = bl_all_df.groupby("clean_owner")["order_no"].nunique().to_dict() if not bl_all_df.empty else {}
-    ctype_map = {}
-    for src in (df_ord_today, pack_tmp, bl_all_df):
-        if src is not None and not src.empty and "clean_owner" in src.columns and "ctype" in src.columns:
-            for _, r in src[["clean_owner", "ctype"]].drop_duplicates().iterrows():
-                ctype_map[r["clean_owner"]] = r["ctype"]
+    # --- 5. Map theo 2 loại khách hàng B2C & B2B ---
+    ord_ct = df_ord_today.groupby("ctype")["total_orders"].sum().to_dict() if not df_ord_today.empty else {}
+    pack_ct = pack_tmp.groupby("ctype")["order_no"].nunique().to_dict() if not pack_tmp.empty else {}
+    bl_today_ct = bl_today_df.groupby("ctype")["order_no"].nunique().to_dict() if not bl_today_df.empty else {}
+    bl_all_ct = bl_all_df.groupby("ctype")["order_no"].nunique().to_dict() if not bl_all_df.empty else {}
 
-    all_clients = sorted(
-        set(ord_map) | set(pack_map) | set(bl_all_map),
-        key=lambda c: (bl_today_map.get(c, 0), pack_map.get(c, 0), ord_map.get(c, 0)),
-        reverse=True,
-    )
+    lines = [
+        "[DỰ BÁO CLEAR BACKLOG - KHO JDL]",
+    ] + time_headers + [
+        "",
+        "1. TỔNG QUAN TOÀN KHO",
+    ]
+    if df_ord_today.empty:
+        lines.append("- Đơn nhận hôm nay (Order): Chưa có file ORDER hôm nay")
+    else:
+        lines.append(f"- Đơn nhận hôm nay (Order): {tot_ord_today:,} đơn")
 
-    def _build_clear_text(max_major_clients: int | None = None, max_forecast_rows: int | None = None) -> str:
-        lines = [
-            "[DỰ BÁO CLEAR BACKLOG & ĐƠN TỚI - KHO JDL]",
-        ] + time_headers + [
-            "",
-            "1. TỔNG QUAN (ORDER - PACKING - BACKLOG)",
-        ]
-        if df_ord_today.empty:
-            lines.append("- Đơn nhận hôm nay (Order): Chưa có file ORDER hôm nay")
-        else:
-            lines.append(f"- Đơn nhận hôm nay (Order): {tot_ord_today:,} đơn")
+    if total_packed > 0:
+        lines.append(f"- Đã đóng gói: {total_packed:,} đơn ({s_min}-{s_max} | TB ca: {int(round(avg_speed)):,}/h | 1h: {recent_speed:,}/h)")
+    else:
+        lines.append("- Đã đóng gói: 0 đơn (chưa có sản lượng hôm nay)")
 
-        if total_packed > 0:
-            lines.append(f"- Đã đóng gói: {total_packed:,} đơn ({s_min}-{s_max} | TB ca: {int(round(avg_speed)):,}/h | 1h: {recent_speed:,}/h)")
-        else:
-            lines.append("- Đã đóng gói: 0 đơn (chưa có sản lượng hôm nay)")
+    bl_extra = f" (+{tot_bl_fut:,} đơn tương lai)" if tot_bl_fut > 0 else ""
+    lines.append(f"- Tồn chờ đóng hiện tại: {tot_bl_today:,} đơn hôm nay{bl_extra}")
 
-        bl_extra = f" (+{tot_bl_fut:,} đơn tương lai)" if tot_bl_fut > 0 else ""
-        lines.append(f"- Tồn chờ đóng: {tot_bl_today:,} đơn hôm nay{bl_extra}")
+    if tot_bl_today == 0:
+        lines.append("- Clear tồn hiện tại: Đã clear hết đơn tồn hôm nay!")
+    elif total_packed > 0 and avg_speed > 0:
+        hrs_now = tot_bl_today / avg_speed
+        etc_now = (now_vn + datetime.timedelta(hours=hrs_now)).strftime("%H:%M")
+        lines.append(f"- Clear tồn hiện tại: ~{_fmt_dur(hrs_now)} -> xong lúc ~{etc_now}")
+    else:
+        lines.append("- Clear tồn hiện tại: Chưa đủ dữ liệu tốc độ đóng gói")
 
-        if tot_bl_today == 0:
-            lines.append("- Dự kiến clear tồn hiện tại: Đã clear hết đơn tồn hôm nay!")
-        elif total_packed > 0 and avg_speed > 0:
-            hrs_avg = tot_bl_today / avg_speed
-            etc_avg = (now_vn + datetime.timedelta(hours=hrs_avg)).strftime("%H:%M")
-            lines.append(f"- Dự kiến clear tồn hiện tại: ~{_fmt_dur(hrs_avg)} -> xong ~{etc_avg} (theo TB ca)")
-        else:
-            lines.append("- Dự kiến clear tồn hiện tại: Chưa đủ dữ liệu tốc độ đóng gói")
-
-        # Mục 2: Chi tiết theo chủ hàng
+    # Dự báo tới mốc 18:00 & tổng thời gian đóng xong
+    if now_vn < cutoff_18:
         lines.append("")
-        lines.append("2. CHI TIẾT CLEAR THEO CHỦ HÀNG (HÔM NAY)")
-        if not all_clients:
-            lines.append("- Chưa có dữ liệu chi tiết theo chủ hàng.")
-        else:
-            major_b2c = [
-                c for c in all_clients
-                if ctype_map.get(c) != "B2B" and (bl_today_map.get(c, 0) >= 10 or pack_map.get(c, 0) >= 10 or ord_map.get(c, 0) >= 10)
-            ]
-            minor_b2c = [c for c in all_clients if ctype_map.get(c) != "B2B" and c not in major_b2c]
-            b2b_clients = [c for c in all_clients if ctype_map.get(c) == "B2B"]
+        lines.append("2. DỰ BÁO THEO NHỊP ĐƠN TỚI 18:00")
+        if has_forecast_to_18:
+            hrs_to_18 = max((cutoff_18 - now_vn).total_seconds() / 3600.0, 0.0)
+            est_pack_to_18 = int(round(avg_speed * hrs_to_18)) if avg_speed > 0 else 0
+            tot_workload_to_18 = tot_bl_today + est_incoming_before_18
+            est_bl_at_18 = max(tot_workload_to_18 - est_pack_to_18, 0)
 
-            if max_major_clients is not None and len(major_b2c) > max_major_clients:
-                overflow_b2c = major_b2c[max_major_clients:]
-                major_b2c = major_b2c[:max_major_clients]
-                minor_b2c = overflow_b2c + minor_b2c
-
-            for c in major_b2c:
-                o = int(ord_map.get(c, 0))
-                p = int(pack_map.get(c, 0))
-                bt = int(bl_today_map.get(c, 0))
-                spd_c = (p / elapsed_hr) if total_packed > 0 else 0.0
-                if bt == 0:
-                    clr_str = "Xong"
-                elif spd_c >= 5.0:
-                    clr_str = f"~{_fmt_dur(bt / spd_c)}"
-                else:
-                    clr_str = "Chờ phân bổ"
-                spd_txt = f" ({int(round(spd_c))}/h)" if spd_c >= 1 else ""
-                lines.append(f"- {c}: Nhận {o:,} | Đóng {p:,}{spd_txt} | Tồn {bt:,} -> {clr_str}")
-
-            if minor_b2c:
-                mo = sum(int(ord_map.get(c, 0)) for c in minor_b2c)
-                mp = sum(int(pack_map.get(c, 0)) for c in minor_b2c)
-                mb = sum(int(bl_today_map.get(c, 0)) for c in minor_b2c)
-                lines.append(f"- B2C khác ({len(minor_b2c)} khách): Nhận {mo:,} | Đóng {mp:,} | Tồn {mb:,}")
-
-            if b2b_clients:
-                bp = sum(int(pack_map.get(c, 0)) for c in b2b_clients)
-                bb_t = sum(int(bl_today_map.get(c, 0)) for c in b2b_clients)
-                bb_f = max(sum(int(bl_all_map.get(c, 0)) for c in b2b_clients) - bb_t, 0)
-                lines.append(f"- B2B (KKV/Chint/Env): Đóng {bp:,} | Tồn hôm nay {bb_t:,} (Tương lai: {bb_f:,})")
-
-        # Mục 3: Dự kiến đơn nhận khung giờ tới
-        lines.append("")
-        lines.append("3. DỰ KIẾN ĐƠN NHẬN CÁC KHUNG GIỜ TỚI (TỪ ORDER)")
-        if not forecast_details:
-            lines.append("- Chưa có dữ liệu lịch sử khung giờ chiều/tối trong bảng ORDER.")
-        else:
-            tot_fut_ord = sum(x[1] for x in forecast_details)
-            shown_rows = forecast_details
-            grouped_rows = []
-            if max_forecast_rows is not None and len(forecast_details) > max_forecast_rows:
-                shown_rows = forecast_details[:max_forecast_rows]
-                grouped_rows = forecast_details[max_forecast_rows:]
-
-            for fh, tot_fh, cli_ests in shown_rows:
-                top3 = sorted(cli_ests.items(), key=lambda x: x[1], reverse=True)[:3]
-                top_str = ", ".join(f"{k}: ~{v:,}" for k, v in top3)
-                lines.append(f"- {fh:02d}:00-{fh+1:02d}:00: ~{tot_fh:,} đơn [{top_str}]")
-
-            if grouped_rows:
-                g_start = grouped_rows[0][0]
-                g_end = grouped_rows[-1][0] + 1
-                g_tot = sum(x[1] for x in grouped_rows)
-                lines.append(f"- {g_start:02d}:00-{g_end:02d}:00: ~{g_tot:,} đơn")
-
-            tot_with_fut = tot_bl_today + tot_fut_ord
+            lines.append(f"- Dự kiến đơn nhận thêm (< 18h00): ~{est_incoming_before_18:,} đơn")
             if avg_speed > 0:
-                lines.append(f"- Tổng dự kiến về thêm: ~{tot_fut_ord:,} đơn -> Tổng tải còn lại: ~{tot_with_fut:,} đơn (~{_fmt_dur(tot_with_fut / avg_speed)} theo TB ca)")
+                lines.append(f"- Dự kiến đóng được tới 18h00: ~{est_pack_to_18:,} đơn (theo TB ca {int(round(avg_speed)):,}/h)")
+                lines.append(f"- Dự kiến TỒN lúc 18h00: ~{est_bl_at_18:,} đơn")
+                hrs_total = tot_workload_to_18 / avg_speed
+                etc_total_dt = now_vn + datetime.timedelta(hours=hrs_total)
+                day_note = " hôm nay" if etc_total_dt.date() == today else f" ngày {etc_total_dt.strftime('%d/%m')}"
+                lines.append(f"- Dự kiến đóng xong toàn bộ: ~{etc_total_dt.strftime('%H:%M')}{day_note} (tổng ~{_fmt_dur(hrs_total)})")
             else:
-                lines.append(f"- Tổng dự kiến về thêm: ~{tot_fut_ord:,} đơn -> Tổng tải còn lại: ~{tot_with_fut:,} đơn")
-            if missing_evening:
-                lines.append("  (Khung 18h-23h chưa có dữ liệu lịch sử cuối ngày trong ORDER)")
+                lines.append(f"- Tổng tải dự kiến tới 18h00: ~{tot_workload_to_18:,} đơn (chưa có tốc độ đóng gói)")
+        else:
+            lines.append("- Chưa có đủ dữ liệu lịch sử khung giờ chiều (< 18h00) trong bảng ORDER.")
 
-        return "\n".join(lines).strip()
+    # Chi tiết tách B2C - B2B
+    lines.append("")
+    lines.append("3. CHI TIẾT CLEAR THEO NHÓM KHÁCH (B2C - B2B)" if now_vn < cutoff_18 else "2. CHI TIẾT CLEAR THEO NHÓM KHÁCH (B2C - B2B)")
 
-    out_text = _build_clear_text(max_major_clients=None, max_forecast_rows=None)
-    if len(out_text) > 1800:
-        for mf in (5, 4, 3):
-            for mc in (10, 8, 6, 4):
-                cand = _build_clear_text(max_major_clients=mc, max_forecast_rows=mf)
-                if len(cand) <= 1800:
-                    return cand
-    return out_text
+    for ct, label in [("B2C", "KHÁCH B2C"), ("B2B", "KHÁCH B2B")]:
+        o = int(ord_ct.get(ct, 0))
+        p = int(pack_ct.get(ct, 0))
+        bt = int(bl_today_ct.get(ct, 0))
+        ba = int(bl_all_ct.get(ct, 0))
+        bf = max(ba - bt, 0)
+        spd_ct = (p / elapsed_hr) if total_packed > 0 else 0.0
+
+        fut_note = f" (+{bf:,} tương lai)" if bf > 0 else ""
+        spd_txt = f" ({int(round(spd_ct)):,}/h)" if spd_ct >= 1 else ""
+
+        if bt == 0:
+            clr_txt = "Đã clear hết"
+        elif spd_ct >= 1.0:
+            hrs_ct = bt / spd_ct
+            etc_ct = (now_vn + datetime.timedelta(hours=hrs_ct)).strftime("%H:%M")
+            clr_txt = f"~{_fmt_dur(hrs_ct)} (xong ~{etc_ct})"
+        elif avg_speed > 0:
+            hrs_ct = bt / avg_speed
+            etc_ct = (now_vn + datetime.timedelta(hours=hrs_ct)).strftime("%H:%M")
+            clr_txt = f"Chưa đóng hôm nay (theo tốc độ chung ~{_fmt_dur(hrs_ct)} -> ~{etc_ct})"
+        else:
+            clr_txt = "Chưa có sản lượng"
+
+        lines.append(f"- {label}: Nhận {o:,} | Đóng {p:,}{spd_txt} | Tồn {bt:,}{fut_note} -> {clr_txt}")
+
+    return "\n".join(lines).strip()
 
 
 def get_bigquery_client():
