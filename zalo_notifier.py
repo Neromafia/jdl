@@ -859,8 +859,7 @@ def format_etc_report(
     else:
         lines.append("- Đã đóng gói: 0 đơn (chưa có sản lượng hôm nay)")
 
-    bl_extra = f" (+{tot_bl_fut:,} đơn tương lai)" if tot_bl_fut > 0 else ""
-    lines.append(f"- Tồn chờ đóng hiện tại: {tot_bl_today:,} đơn hôm nay{bl_extra}")
+    lines.append(f"- Tồn chờ đóng hôm nay: {tot_bl_today:,} đơn")
 
     if tot_bl_today == 0:
         lines.append("- Clear tồn hiện tại: Đã clear hết đơn tồn hôm nay!")
@@ -902,11 +901,8 @@ def format_etc_report(
         o = int(ord_ct.get(ct, 0))
         p = int(pack_ct.get(ct, 0))
         bt = int(bl_today_ct.get(ct, 0))
-        ba = int(bl_all_ct.get(ct, 0))
-        bf = max(ba - bt, 0)
         spd_ct = (p / elapsed_hr) if total_packed > 0 else 0.0
 
-        fut_note = f" (+{bf:,} tương lai)" if bf > 0 else ""
         spd_txt = f" ({int(round(spd_ct)):,}/h)" if spd_ct >= 1 else ""
 
         if bt == 0:
@@ -922,7 +918,7 @@ def format_etc_report(
         else:
             clr_txt = "Chưa có sản lượng"
 
-        lines.append(f"- {label}: Nhận {o:,} | Đóng {p:,}{spd_txt} | Tồn {bt:,}{fut_note} -> {clr_txt}")
+        lines.append(f"- {label}: Nhận {o:,} | Đóng {p:,}{spd_txt} | Tồn {bt:,} -> {clr_txt}")
 
     return "\n".join(lines).strip()
 
