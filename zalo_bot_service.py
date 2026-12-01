@@ -81,6 +81,7 @@ def get_warehouse_realtime_context(ttl_sec: float = 60.0) -> str:
         SELECT owner_name, customer_type, SUM(total_orders) as total_orders
         FROM `jingdong-505914.wms_data.fact_order`
         WHERE DATE(order_date) = '{today_str}'
+          AND LOWER(TRIM(COALESCE(order_status, ''))) = 'order received'
         GROUP BY owner_name, customer_type
         ORDER BY total_orders DESC
         """

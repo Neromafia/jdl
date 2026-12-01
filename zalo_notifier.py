@@ -744,6 +744,10 @@ def format_etc_report(
                 ord_tmp[hc] = 0
         ord_tmp["total_orders"] = pd.to_numeric(ord_tmp.get("total_orders", 0), errors="coerce").fillna(0).astype(int)
         ord_tmp["_ord_date"] = pd.to_datetime(ord_tmp["order_date"], errors="coerce").dt.date
+        if "order_status" in ord_tmp.columns:
+            st_low = ord_tmp["order_status"].fillna("").astype(str).str.strip().str.lower()
+            has_rec = ord_tmp.assign(_sl=st_low).groupby("_ord_date")["_sl"].transform(lambda s: (s == "order received").any())
+            ord_tmp = ord_tmp[~has_rec | (st_low == "order received")].copy()
         ord_tmp["ctype"] = ord_tmp.get("owner_name", "").apply(classify_packing_client)
         df_ord_today = ord_tmp[ord_tmp["_ord_date"] == today].copy()
         df_ord_hist = ord_tmp[ord_tmp["_ord_date"] < today].copy()
@@ -1230,6 +1234,7 @@ def handle_order_command(target_chat_id: str = None) -> tuple[bool, str]:
             SUM(total_orders) as total_orders
         FROM `jingdong-505914.wms_data.fact_order`
         WHERE DATE(order_date) = '{today_str}'
+          AND LOWER(TRIM(COALESCE(order_status, ''))) = 'order received'
         GROUP BY owner_name, customer_type
         HAVING total_orders > 0
         ORDER BY total_orders DESC
@@ -1241,6 +1246,7 @@ def handle_order_command(target_chat_id: str = None) -> tuple[bool, str]:
             sql_latest = """
             SELECT MAX(DATE(order_date)) as max_date
             FROM `jingdong-505914.wms_data.fact_order`
+            WHERE LOWER(TRIM(COALESCE(order_status, ''))) = 'order received'
             """
             df_latest = client.query(sql_latest).to_dataframe()
             if not df_latest.empty and df_latest['max_date'].iloc[0] is not None:
@@ -1252,6 +1258,7 @@ def handle_order_command(target_chat_id: str = None) -> tuple[bool, str]:
                     SUM(total_orders) as total_orders
                 FROM `jingdong-505914.wms_data.fact_order`
                 WHERE DATE(order_date) = '{latest_date}'
+                  AND LOWER(TRIM(COALESCE(order_status, ''))) = 'order received'
                 GROUP BY owner_name, customer_type
                 HAVING total_orders > 0
                 ORDER BY total_orders DESC
