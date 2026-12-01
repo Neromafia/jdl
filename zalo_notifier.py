@@ -1897,8 +1897,10 @@ def format_warehouse_sla_report(
                 if qty_val is None or (isinstance(qty_val, float) and pd.isna(qty_val)):
                     qty_val = r.get("reported_qty")
                 try:
-                    qty_str = f"{int(float(qty_val))}" if qty_val is not None and not pd.isna(qty_val) else ""
+                    qty_int = int(float(qty_val)) if qty_val is not None and not pd.isna(qty_val) else 0
+                    qty_str = f"{qty_int}" if qty_val is not None and not pd.isna(qty_val) else ""
                 except Exception:
+                    qty_int = 0
                     qty_str = ""
                 parts = []
                 if cell:
@@ -1913,13 +1915,16 @@ def format_warehouse_sla_report(
                     "deadline": deadline,
                     "rem_sec": rem_sec,
                     "extra": extra_info,
+                    "cell": cell,
+                    "dtype_vn": dtype_vn,
+                    "qty_int": qty_int,
                 })
 
     # Tổng hợp thống kê
     all_buckets = [
-        ("1. CHỜ NGHIỆM THU", "đơn", recv_items),
-        ("2. CHỜ LÊN KỆ", "đơn", pa_items),
-        ("3. CHỜ XỬ LÝ CHÊNH LỆCH", "mã", dc_items),
+        ("1. CHỜ NGHIỆM THU", "đơn", recv_items, False),
+        ("2. CHỜ LÊN KỆ", "đơn", pa_items, False),
+        ("3. CHỜ XỬ LÝ CHÊNH LỆCH", "mã", dc_items, True),
     ]
 
     urgent_sec = urgent_hours * 3600.0
@@ -1928,33 +1933,39 @@ def format_warehouse_sla_report(
     total_urgent = sum(sum(1 for it in b[2] if 0 <= it["rem_sec"] <= urgent_sec) for b in all_buckets)
 
     header = "[CẢNH BÁO QUÁ HẠN SLA KHO - KHO JDL]"
-    lines = [
-        header,
-        f"Cập nhật: {now_vn.strftime('%H:%M %d/%m/%Y')}",
-    ]
 
-    if total_today == 0:
-        lines.append("")
-        lines.append("Hiện không có đơn/mã nào đến hạn trong hôm nay hoặc quá hạn:")
-        lines.append("- Chờ nghiệm thu: 0 đơn")
-        lines.append("- Chờ lên kệ: 0 đơn")
-        lines.append("- Chờ xử lý chênh lệch: 0 mã")
-    else:
+    def _fmt_dl(dt_val):
+        return dt_val.strftime("%H:%M") if dt_val.date() == today_vn else dt_val.strftime("%H:%M %d/%m")
+
+    def _build_lines(max_detail_lines: int | None = None, client_only_summary: bool = False) -> list[str]:
+        out_lines = [
+            header,
+            f"Cập nhật: {now_vn.strftime('%H:%M %d/%m/%Y')}",
+        ]
+
+        if total_today == 0:
+            out_lines.append("")
+            out_lines.append("Hiện không có đơn/mã nào đến hạn trong hôm nay hoặc quá hạn:")
+            out_lines.append("- Chờ nghiệm thu: 0 đơn")
+            out_lines.append("- Chờ lên kệ: 0 đơn")
+            out_lines.append("- Chờ xử lý chênh lệch: 0 mã")
+            return out_lines
+
         summary_parts = [f"Hạn hôm nay: {total_today:,}"]
         if total_overdue > 0:
             summary_parts.append(f"Quá hạn: {total_overdue:,}")
         if total_urgent > 0:
             summary_parts.append(f"Sắp quá hạn <=2h: {total_urgent:,}")
-        lines.append("Tổng quan: " + " | ".join(summary_parts))
+        out_lines.append("Tổng quan: " + " | ".join(summary_parts))
 
-        for title, unit, items in all_buckets:
-            lines.append("")
+        for title, unit, items, is_diff in all_buckets:
+            out_lines.append("")
             if not items:
-                lines.append(f"{title}: Không có {unit} đến hạn hôm nay.")
+                out_lines.append(f"{title}: Không có {unit} đến hạn hôm nay.")
                 continue
 
-            overdue = sorted([it for it in items if it["rem_sec"] < 0], key=lambda x: (x["client"], x["rem_sec"]))
-            urgent = sorted([it for it in items if 0 <= it["rem_sec"] <= urgent_sec], key=lambda x: (x["client"], x["rem_sec"]))
+            overdue = sorted([it for it in items if it["rem_sec"] < 0], key=lambda x: x["rem_sec"])
+            urgent = sorted([it for it in items if 0 <= it["rem_sec"] <= urgent_sec], key=lambda x: x["rem_sec"])
             later = [it for it in items if it["rem_sec"] > urgent_sec]
 
             hdr_stats = [f"{len(items):,} {unit}"]
@@ -1962,20 +1973,112 @@ def format_warehouse_sla_report(
                 hdr_stats.append(f"Trễ: {len(overdue):,}")
             if urgent:
                 hdr_stats.append(f"<=2h: {len(urgent):,}")
-            lines.append(f"{title} ({' | '.join(hdr_stats)})")
+            out_lines.append(f"{title} ({' | '.join(hdr_stats)})")
 
             def _append_detail_group(sub_items: list, group_label: str):
-                lines.append(f"• {group_label} ({len(sub_items):,} {unit}):")
+                out_lines.append(f"• {group_label} ({len(sub_items):,} {unit}):")
                 by_client = {}
                 for it in sub_items:
                     by_client.setdefault(it["client"], []).append(it)
-                for cli, cli_items in by_client.items():
-                    lines.append(f"  - {cli} ({len(cli_items)}):")
-                    for it in cli_items:
-                        s_str = it["start_dt"].strftime("%H:%M %d/%m")
-                        d_str = it["deadline"].strftime("%H:%M %d/%m")
-                        r_str = _fmt_sla_rem(it["rem_sec"])
-                        lines.append(f"    + {it['id']}{it['extra']} | Nhận: {s_str} | Hạn: {d_str} ({r_str})")
+                # Sắp xếp khách hàng theo mức độ gấp nhất (rem_sec nhỏ nhất) rồi số lượng giảm dần
+                sorted_clients = sorted(
+                    by_client.items(),
+                    key=lambda kv: (min(x["rem_sec"] for x in kv[1]), -len(kv[1]), kv[0])
+                )
+
+                if client_only_summary:
+                    for cli, cli_items in sorted_clients:
+                        cli_min = min(cli_items, key=lambda x: x["rem_sec"])
+                        r_str = _fmt_sla_rem(cli_min["rem_sec"])
+                        d_str = _fmt_dl(cli_min["deadline"])
+                        out_lines.append(f"  - {cli}: {len(cli_items):,} {unit} | Sớm nhất {d_str} ({r_str})")
+                    return
+
+                if is_diff:
+                    # Gom theo Cell cho Chênh lệch
+                    for cli, cli_items in sorted_clients:
+                        tot_pcs = sum(x.get("qty_int", 0) for x in cli_items)
+                        pcs_note = f" - {tot_pcs:,} pcs" if tot_pcs > 0 and len(cli_items) > 1 else ""
+                        if len(cli_items) == 1:
+                            it = cli_items[0]
+                            d_str = _fmt_dl(it["deadline"])
+                            r_str = _fmt_sla_rem(it["rem_sec"])
+                            out_lines.append(f"  - {cli}: {it['id']}{it['extra']} | Hạn {d_str} ({r_str})")
+                            continue
+
+                        out_lines.append(f"  - {cli} ({len(cli_items):,} {unit}{pcs_note}):")
+                        by_cell = {}
+                        for it in cli_items:
+                            c_key = it.get("cell") or "Không rõ Cell"
+                            by_cell.setdefault(c_key, []).append(it)
+                        sorted_cells = sorted(
+                            by_cell.items(),
+                            key=lambda kv: (min(x["rem_sec"] for x in kv[1]), -len(kv[1]), kv[0])
+                        )
+                        shown_cnt = 0
+                        hidden_cnt = 0
+                        for idx, (c_key, c_items) in enumerate(sorted_cells):
+                            if max_detail_lines is not None and shown_cnt >= max_detail_lines:
+                                hidden_cnt = sum(len(v) for _, v in sorted_cells[idx:])
+                                break
+                            c_sorted = sorted(c_items, key=lambda x: x["rem_sec"])
+                            if len(c_sorted) == 1:
+                                it = c_sorted[0]
+                                d_str = _fmt_dl(it["deadline"])
+                                r_str = _fmt_sla_rem(it["rem_sec"])
+                                d_qty = f"{it.get('dtype_vn', '')} {it.get('qty_int', '')}".strip()
+                                q_part = f" ({d_qty})" if d_qty else ""
+                                out_lines.append(f"    + {c_key}: {it['id']}{q_part} | Hạn {d_str} ({r_str})")
+                            else:
+                                min_it = c_sorted[0]
+                                max_it = c_sorted[-1]
+                                d_min = _fmt_dl(min_it["deadline"])
+                                d_max = _fmt_dl(max_it["deadline"])
+                                d_range = d_min if d_min == d_max else f"{d_min}~{d_max}"
+                                r_str = _fmt_sla_rem(min_it["rem_sec"])
+                                dtype_totals = {}
+                                for x in c_sorted:
+                                    dt_k = x.get("dtype_vn") or "SL"
+                                    dtype_totals[dt_k] = dtype_totals.get(dt_k, 0) + x.get("qty_int", 0)
+                                q_sum = ", ".join(f"{k} {v:,}" for k, v in dtype_totals.items() if v > 0)
+                                q_part = f" ({q_sum})" if q_sum else ""
+                                out_lines.append(f"    + {c_key}: {len(c_sorted):,} mã{q_part} | Hạn {d_range} ({r_str})")
+                            shown_cnt += 1
+                        if hidden_cnt > 0:
+                            out_lines.append(f"    ... và {hidden_cnt:,} mã ở các vị trí khác")
+                else:
+                    # Nghiệm thu / Lên kệ: giữ mã đơn gọn (bỏ Nhận)
+                    total_items_shown = 0
+                    for cli, cli_items in sorted_clients:
+                        c_sorted = sorted(cli_items, key=lambda x: x["rem_sec"])
+                        if len(c_sorted) == 1:
+                            if max_detail_lines is not None and total_items_shown >= max_detail_lines:
+                                rem_all = len(sub_items) - total_items_shown
+                                out_lines.append(f"    ... và {rem_all:,} {unit} khác")
+                                break
+                            it = c_sorted[0]
+                            d_str = _fmt_dl(it["deadline"])
+                            r_str = _fmt_sla_rem(it["rem_sec"])
+                            out_lines.append(f"  - {cli} (1): {it['id']} | Hạn {d_str} ({r_str})")
+                            total_items_shown += 1
+                        else:
+                            if max_detail_lines is not None and total_items_shown >= max_detail_lines:
+                                rem_all = len(sub_items) - total_items_shown
+                                out_lines.append(f"    ... và {rem_all:,} {unit} khác")
+                                break
+                            out_lines.append(f"  - {cli} ({len(c_sorted):,}):")
+                            for it in c_sorted:
+                                if max_detail_lines is not None and total_items_shown >= max_detail_lines:
+                                    rem_all = len(sub_items) - total_items_shown
+                                    out_lines.append(f"    ... và {rem_all:,} {unit} khác")
+                                    break
+                                d_str = _fmt_dl(it["deadline"])
+                                r_str = _fmt_sla_rem(it["rem_sec"])
+                                out_lines.append(f"    + {it['id']} | Hạn {d_str} ({r_str})")
+                                total_items_shown += 1
+                            else:
+                                continue
+                            break
 
             if overdue:
                 _append_detail_group(overdue, "ĐÃ QUÁ HẠN")
@@ -1987,7 +2090,22 @@ def format_warehouse_sla_report(
                     cnt_map[it["client"]] = cnt_map.get(it["client"], 0) + 1
                 sorted_cnt = sorted(cnt_map.items(), key=lambda x: (-x[1], x[0]))
                 compact = ", ".join(f"{k} ({v})" for k, v in sorted_cnt)
-                lines.append(f"• Hạn hôm nay (> {urgent_hours:g}h) ({len(later):,} {unit}): {compact}")
+                out_lines.append(f"• Hạn hôm nay (> {urgent_hours:g}h) ({len(later):,} {unit}): {compact}")
+
+        return out_lines
+
+    lines = _build_lines(max_detail_lines=None, client_only_summary=False)
+    full_msg = "\n".join(lines).strip()
+    if len(full_msg) > 1800:
+        for cap in (12, 8, 5, 3, 2, 1):
+            lines_capped = _build_lines(max_detail_lines=cap, client_only_summary=False)
+            cand = "\n".join(lines_capped).strip()
+            if len(cand) <= 1800:
+                full_msg = cand
+                break
+        else:
+            lines_sum = _build_lines(max_detail_lines=None, client_only_summary=True)
+            full_msg = "\n".join(lines_sum).strip()
 
     stats = {
         "total_today": total_today,
@@ -1997,7 +2115,7 @@ def format_warehouse_sla_report(
         "pa_today": len(pa_items),
         "dc_today": len(dc_items),
     }
-    messages = _split_zalo_lines(lines, header_prefix=header, max_chars=1800)
+    messages = _split_zalo_lines(full_msg.splitlines(), header_prefix=header, max_chars=1800)
     return messages, stats
 
 
