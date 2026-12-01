@@ -242,7 +242,7 @@ def compute_backlog_effective_sla(df_backlog: pd.DataFrame) -> pd.DataFrame:
         r_dt = row.get('rec_dt')
 
         if classify_packing_client(owner_raw) == 'B2B' or pd.isna(r_dt):
-            return p_dt, "B2B"
+            return p_dt, "PET"
 
         u = owner_raw.upper()
         if any(k in u for k in ['YAOYAO', 'POP MART', 'CHICMAX', 'VENTION', 'MIRA', 'HADAY']):
@@ -273,8 +273,9 @@ def compute_backlog_effective_sla(df_backlog: pd.DataFrame) -> pd.DataFrame:
             cot_dt = datetime.datetime.combine(d + datetime.timedelta(days=1), datetime.time(23, 30, 0))
             cot_label = base_cot
 
-        eff_dt = min(cot_dt, p_dt) if pd.notna(p_dt) else cot_dt
-        return eff_dt, cot_label
+        if pd.notna(p_dt) and p_dt < cot_dt:
+            return p_dt, "PET"
+        return cot_dt, cot_label
 
     calc_res = df.apply(_calc_row, axis=1)
     df['sla_dt'] = [r[0] for r in calc_res]
@@ -401,8 +402,21 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
             n_urg_pcs = int(grp_urg["piece_qty"].sum())
             min_urg_sla = grp_urg["sla_dt"].min() if n_urg_ord > 0 else pd.NaT
             min_t_str = min_urg_sla.strftime('%H:%M') if pd.notna(min_urg_sla) else ""
-            over_cot12 = bool((grp_over["cot_label"] == "COT 12H").any()) if n_over_ord > 0 else False
-            urg_cot12 = bool((grp_urg["cot_label"] == "COT 12H").any()) if n_urg_ord > 0 else False
+
+            def _fmt_src_tags(sub_df):
+                if sub_df.empty:
+                    return ""
+                order_prio = {"COT 12H": 0, "PET": 1, "COT 14H": 2, "COT 18H": 3}
+                tags = sorted(
+                    {str(x) for x in sub_df["cot_label"].dropna().tolist() if str(x)},
+                    key=lambda s: order_prio.get(s, 9)
+                )
+                return f" ({'/'.join(tags)})" if tags else ""
+
+            over_tag = _fmt_src_tags(grp_over)
+            urg_earliest = grp_urg[grp_urg["sla_dt"] == min_urg_sla] if (n_urg_ord > 0 and pd.notna(min_urg_sla)) else grp_urg
+            urg_tag = _fmt_src_tags(urg_earliest)
+
             risk_summary.append({
                 "owner": owner,
                 "risk_orders": n_risk_ord,
@@ -412,18 +426,16 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
                 "urgent_orders": n_urg_ord,
                 "urgent_pcs": n_urg_pcs,
                 "min_time": min_t_str,
-                "over_cot12": over_cot12,
-                "urg_cot12": urg_cot12
+                "over_tag": over_tag,
+                "urg_tag": urg_tag,
             })
         risk_summary.sort(key=lambda x: (x["overdue_orders"], x["risk_orders"]), reverse=True)
         for r in risk_summary:
             parts = []
             if r["overdue_orders"] > 0:
-                c12 = " (COT 12H)" if r["over_cot12"] else ""
-                parts.append(f"ĐÃ TRỄ: {r['overdue_orders']:,} đơn ({r['overdue_pcs']:,} pcs){c12}")
+                parts.append(f"ĐÃ TRỄ: {r['overdue_orders']:,} đơn ({r['overdue_pcs']:,} pcs){r['over_tag']}")
             if r["urgent_orders"] > 0:
-                c12 = " (COT 12H)" if r["urg_cot12"] else ""
-                parts.append(f"Sắp trễ: {r['urgent_orders']:,} đơn ({r['urgent_pcs']:,} pcs) - Hạn {r['min_time']}{c12}")
+                parts.append(f"Sắp trễ: {r['urgent_orders']:,} đơn ({r['urgent_pcs']:,} pcs) - Hạn {r['min_time']}{r['urg_tag']}")
             note_str = " | ".join(parts)
             lines.append(f"- {r['owner']}: {r['risk_orders']:,} đơn ({r['risk_pcs']:,} pcs) [{note_str}]")
 
