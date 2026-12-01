@@ -393,13 +393,16 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
         for owner, grp in df_today_risk.groupby("clean_owner"):
             n_risk_ord = len(grp)
             n_risk_pcs = int(grp["piece_qty"].sum())
-            n_over_ord = int((grp["diff_sec"] < 0).sum())
-            n_over_pcs = int(grp[grp["diff_sec"] < 0]["piece_qty"].sum())
-            n_urg_ord = int((grp["diff_sec"] >= 0).sum())
-            n_urg_pcs = int(grp[grp["diff_sec"] >= 0]["piece_qty"].sum())
-            min_sla = grp["sla_dt"].min()
-            min_t_str = min_sla.strftime('%H:%M') if pd.notna(min_sla) else ""
-            has_cot12 = bool((grp["cot_label"] == "COT 12H").any())
+            grp_over = grp[grp["diff_sec"] < 0]
+            grp_urg = grp[grp["diff_sec"] >= 0]
+            n_over_ord = len(grp_over)
+            n_over_pcs = int(grp_over["piece_qty"].sum())
+            n_urg_ord = len(grp_urg)
+            n_urg_pcs = int(grp_urg["piece_qty"].sum())
+            min_urg_sla = grp_urg["sla_dt"].min() if n_urg_ord > 0 else pd.NaT
+            min_t_str = min_urg_sla.strftime('%H:%M') if pd.notna(min_urg_sla) else ""
+            over_cot12 = bool((grp_over["cot_label"] == "COT 12H").any()) if n_over_ord > 0 else False
+            urg_cot12 = bool((grp_urg["cot_label"] == "COT 12H").any()) if n_urg_ord > 0 else False
             risk_summary.append({
                 "owner": owner,
                 "risk_orders": n_risk_ord,
@@ -409,16 +412,18 @@ def format_detailed_backlog_list(df_backlog: pd.DataFrame, now_vn: datetime.date
                 "urgent_orders": n_urg_ord,
                 "urgent_pcs": n_urg_pcs,
                 "min_time": min_t_str,
-                "has_cot12": has_cot12
+                "over_cot12": over_cot12,
+                "urg_cot12": urg_cot12
             })
         risk_summary.sort(key=lambda x: (x["overdue_orders"], x["risk_orders"]), reverse=True)
         for r in risk_summary:
             parts = []
-            cot_note = " (COT 12H)" if r["has_cot12"] else ""
             if r["overdue_orders"] > 0:
-                parts.append(f"ĐÃ TRỄ: {r['overdue_orders']:,} đơn ({r['overdue_pcs']:,} pcs){cot_note if r['urgent_orders'] == 0 else ''}")
+                c12 = " (COT 12H)" if r["over_cot12"] else ""
+                parts.append(f"ĐÃ TRỄ: {r['overdue_orders']:,} đơn ({r['overdue_pcs']:,} pcs){c12}")
             if r["urgent_orders"] > 0:
-                parts.append(f"Sắp trễ: {r['urgent_orders']:,} đơn ({r['urgent_pcs']:,} pcs) - Hạn {r['min_time']}{cot_note}")
+                c12 = " (COT 12H)" if r["urg_cot12"] else ""
+                parts.append(f"Sắp trễ: {r['urgent_orders']:,} đơn ({r['urgent_pcs']:,} pcs) - Hạn {r['min_time']}{c12}")
             note_str = " | ".join(parts)
             lines.append(f"- {r['owner']}: {r['risk_orders']:,} đơn ({r['risk_pcs']:,} pcs) [{note_str}]")
 
