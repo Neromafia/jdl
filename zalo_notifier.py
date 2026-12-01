@@ -763,6 +763,10 @@ def format_etc_report(
             pack_tmp = pack_tmp[pack_tmp["pack_time"].notna()]
         if "owner_name" not in pack_tmp.columns:
             pack_tmp["owner_name"] = ""
+        if "packing_qty" in pack_tmp.columns:
+            pack_tmp["packing_qty"] = pd.to_numeric(pack_tmp["packing_qty"], errors="coerce").fillna(0.0)
+        else:
+            pack_tmp["packing_qty"] = 0.0
         pack_tmp["ctype"] = pack_tmp["owner_name"].apply(classify_packing_client)
         total_packed = int(pack_tmp["order_no"].nunique())
         if not pack_tmp.empty and "pack_time" in pack_tmp.columns:
@@ -788,6 +792,10 @@ def format_etc_report(
         elif "owner_name" in df_bl.columns and ("received_time" in df_bl.columns or "production_end_time" in df_bl.columns):
             bl_all_df = compute_backlog_effective_sla(df_bl)
             bl_all_df["ctype"] = bl_all_df["owner_name"].apply(classify_packing_client)
+            if "piece_qty" in bl_all_df.columns:
+                bl_all_df["piece_qty"] = pd.to_numeric(bl_all_df["piece_qty"], errors="coerce").fillna(0.0)
+            else:
+                bl_all_df["piece_qty"] = 0.0
             bl_today_df = bl_all_df[bl_all_df["sla_dt"].dt.date <= today].copy()
             tot_bl_today = int(bl_today_df["order_no"].nunique())
             tot_bl_all = int(bl_all_df["order_no"].nunique())
@@ -840,9 +848,34 @@ def format_etc_report(
             est_incoming_before_18 += est_hour_tot
 
     pack_ct = pack_tmp.groupby("ctype")["order_no"].nunique().to_dict() if not pack_tmp.empty else {}
+    pack_pcs_ct = pack_tmp.groupby("ctype")["packing_qty"].sum().to_dict() if not pack_tmp.empty else {}
     bl_today_ct = bl_today_df.groupby("ctype")["order_no"].nunique().to_dict() if not bl_today_df.empty else {}
+    bl_today_pcs_ct = bl_today_df.groupby("ctype")["piece_qty"].sum().to_dict() if not bl_today_df.empty else {}
 
     def _fmt_ct_finish(ct: str, add_incoming: bool = True) -> str:
+        # B2B tính theo PCS/giờ (do số lượng PCS/đơn chênh lệch rất lớn), không cộng dồn forecast đơn ngày hôm nay vì B2B có PET nhiều ngày
+        if ct == "B2B":
+            bl_ord_b2b = int(bl_today_ct.get("B2B", 0))
+            bl_pcs_b2b = int(round(bl_today_pcs_ct.get("B2B", 0)))
+            if bl_ord_b2b == 0 and bl_pcs_b2b == 0:
+                return "Đã clear hết"
+            p_pcs_b2b = float(pack_pcs_ct.get("B2B", 0))
+            p_ord_b2b = int(pack_ct.get("B2B", 0))
+            if bl_pcs_b2b > 0 and p_pcs_b2b > 0:
+                spd_pcs = p_pcs_b2b / elapsed_hr
+                hrs_b2b = bl_pcs_b2b / spd_pcs
+                etc_dt = now_vn + datetime.timedelta(hours=hrs_b2b)
+                day_note = " hôm nay" if etc_dt.date() == today else f" ngày {etc_dt.strftime('%d/%m')}"
+                return f"~{etc_dt.strftime('%H:%M')}{day_note} (tổng ~{_fmt_dur(hrs_b2b)} | {bl_ord_b2b:,} đơn - {bl_pcs_b2b:,} pcs, {int(round(spd_pcs)):,} pcs/h)"
+            if p_ord_b2b > 0:
+                spd_ord = p_ord_b2b / elapsed_hr
+                hrs_b2b = bl_ord_b2b / spd_ord
+                etc_dt = now_vn + datetime.timedelta(hours=hrs_b2b)
+                day_note = " hôm nay" if etc_dt.date() == today else f" ngày {etc_dt.strftime('%d/%m')}"
+                return f"~{etc_dt.strftime('%H:%M')}{day_note} (tổng ~{_fmt_dur(hrs_b2b)})"
+            pcs_note = f" - {bl_pcs_b2b:,} pcs" if bl_pcs_b2b > 0 else ""
+            return f"Tồn {bl_ord_b2b:,} đơn{pcs_note} (chưa có sản lượng B2B hôm nay)"
+
         load_ct = int(bl_today_ct.get(ct, 0)) + (int(est_incoming_ct.get(ct, 0)) if add_incoming else 0)
         if load_ct == 0:
             return "Đã clear hết"
@@ -881,7 +914,7 @@ def format_etc_report(
         hrs_now = tot_bl_today / avg_speed
         etc_now = (now_vn + datetime.timedelta(hours=hrs_now)).strftime("%H:%M")
         lines.append(f"- Clear tồn hiện tại: ~{_fmt_dur(hrs_now)} -> xong lúc ~{etc_now}")
-        if now_vn >= cutoff_18:
+        if now_vn >= cutoff_18 or not has_forecast_to_18:
             lines.append(f"  + Dự kiến đóng xong B2C: {_fmt_ct_finish('B2C', add_incoming=False)}")
             lines.append(f"  + Dự kiến đóng xong B2B: {_fmt_ct_finish('B2B', add_incoming=False)}")
     else:
@@ -951,14 +984,14 @@ def handle_etc_command(target_chat_id: str = None, dry_run: bool = False) -> tup
         today = now_vn.date()
 
         sql_pack = f"""
-        SELECT pack_time, order_no, owner_name
+        SELECT pack_time, order_no, owner_name, SAFE_CAST(packing_qty AS FLOAT64) as packing_qty
         FROM `jingdong-505914.wms_data.fact_packing`
         WHERE DATE(pack_time) = '{today}'
         """
         df_pack = client.query(sql_pack).to_dataframe()
 
         sql_bl = """
-        SELECT order_no, owner_name, received_time, production_end_time
+        SELECT order_no, owner_name, SAFE_CAST(piece_qty AS FLOAT64) as piece_qty, received_time, production_end_time
         FROM `jingdong-505914.wms_data.fact_backlog`
         """
         df_bl = client.query(sql_bl).to_dataframe()
