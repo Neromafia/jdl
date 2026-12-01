@@ -802,6 +802,7 @@ def format_etc_report(
     cutoff_18 = datetime.datetime.combine(today, datetime.time(18, 0, 0))
     curr_h = now_vn.hour
     est_incoming_before_18 = 0
+    est_incoming_ct = {"B2C": 0, "B2B": 0}
     has_forecast_to_18 = False
 
     if now_vn < cutoff_18 and not df_ord_hist.empty:
@@ -834,8 +835,27 @@ def format_etc_report(
                 if fh == curr_h and not df_ord_today.empty:
                     actual_curr_h = int(df_ord_today[df_ord_today["ctype"] == ct][col].sum())
                     est_ct = max(est_ct - actual_curr_h, 0)
+                est_incoming_ct[ct] = est_incoming_ct.get(ct, 0) + est_ct
                 est_hour_tot += est_ct
             est_incoming_before_18 += est_hour_tot
+
+    pack_ct = pack_tmp.groupby("ctype")["order_no"].nunique().to_dict() if not pack_tmp.empty else {}
+    bl_today_ct = bl_today_df.groupby("ctype")["order_no"].nunique().to_dict() if not bl_today_df.empty else {}
+
+    def _fmt_ct_finish(ct: str, add_incoming: bool = True) -> str:
+        load_ct = int(bl_today_ct.get(ct, 0)) + (int(est_incoming_ct.get(ct, 0)) if add_incoming else 0)
+        if load_ct == 0:
+            return "Đã clear hết"
+        p_ct = int(pack_ct.get(ct, 0))
+        spd_ct = (p_ct / elapsed_hr) if (total_packed > 0 and p_ct > 0) else 0.0
+        eff_spd = spd_ct if spd_ct >= 1.0 else avg_speed
+        if eff_spd <= 0:
+            return f"Tồn {load_ct:,} đơn (chưa có tốc độ)"
+        hrs_ct = load_ct / eff_spd
+        etc_dt = now_vn + datetime.timedelta(hours=hrs_ct)
+        day_note = " hôm nay" if etc_dt.date() == today else f" ngày {etc_dt.strftime('%d/%m')}"
+        spd_note = "" if spd_ct >= 1.0 else ", theo TB kho"
+        return f"~{etc_dt.strftime('%H:%M')}{day_note} (tổng ~{_fmt_dur(hrs_ct)}{spd_note})"
 
     lines = [
         "[DỰ BÁO CLEAR BACKLOG - KHO JDL]",
@@ -861,10 +881,13 @@ def format_etc_report(
         hrs_now = tot_bl_today / avg_speed
         etc_now = (now_vn + datetime.timedelta(hours=hrs_now)).strftime("%H:%M")
         lines.append(f"- Clear tồn hiện tại: ~{_fmt_dur(hrs_now)} -> xong lúc ~{etc_now}")
+        if now_vn >= cutoff_18:
+            lines.append(f"  + Dự kiến đóng xong B2C: {_fmt_ct_finish('B2C', add_incoming=False)}")
+            lines.append(f"  + Dự kiến đóng xong B2B: {_fmt_ct_finish('B2B', add_incoming=False)}")
     else:
         lines.append("- Clear tồn hiện tại: Chưa đủ dữ liệu tốc độ đóng gói")
 
-    # Dự báo tới mốc 18:00 & tổng thời gian đóng xong
+    # Dự báo tới mốc 18:00 & tách riêng B2C / B2B
     if now_vn < cutoff_18:
         lines.append("")
         lines.append("2. DỰ BÁO THEO NHỊP ĐƠN TỚI 18:00")
@@ -878,10 +901,8 @@ def format_etc_report(
             if avg_speed > 0:
                 lines.append(f"- Dự kiến đóng được tới 18h00: ~{est_pack_to_18:,} đơn (theo TB ca {int(round(avg_speed)):,}/h)")
                 lines.append(f"- Dự kiến TỒN lúc 18h00: ~{est_bl_at_18:,} đơn")
-                hrs_total = tot_workload_to_18 / avg_speed
-                etc_total_dt = now_vn + datetime.timedelta(hours=hrs_total)
-                day_note = " hôm nay" if etc_total_dt.date() == today else f" ngày {etc_total_dt.strftime('%d/%m')}"
-                lines.append(f"- Dự kiến đóng xong toàn bộ: ~{etc_total_dt.strftime('%H:%M')}{day_note} (tổng ~{_fmt_dur(hrs_total)})")
+                lines.append(f"- Dự kiến đóng xong B2C: {_fmt_ct_finish('B2C', add_incoming=True)}")
+                lines.append(f"- Dự kiến đóng xong B2B: {_fmt_ct_finish('B2B', add_incoming=True)}")
             else:
                 lines.append(f"- Tổng tải dự kiến tới 18h00: ~{tot_workload_to_18:,} đơn (chưa có tốc độ đóng gói)")
         else:
